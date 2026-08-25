@@ -1,0 +1,65 @@
+# JVM crash related
+core.*
+hs_err_pid*
+
+# Intellij
+/.idea/*
+!/.idea/runConfigurations
+!/.idea/icon.svg
+*.iml
+*.ipr
+*.iws
+out/
+
+# Eclipse
+.classpath
+.project
+.settings/
+
+# netbeans
+nbproject/
+nbactions.xml
+
+# Gradle
+.gradle/
+build/
+*/build/
+
+# we use maven!
+build.xml
+
+# Maven
+log/
+target/
+dependency-reduced-pom.xml
+
+# various other potential build files
+build/
+bin/
+dist/
+manifest.mf
+
+# Mac
+.DS_Store/
+.DS_Store
+
+# vim
+.*.sw[a-p]
+
+# Linux temp files
+*~
+
+# other stuff
+/run
+
+/spaper-server/build.gradle.kts
+/spaper-server/src/minecraft
+/paper-server
+/spaper-api/build.gradle.kts
+/paper-api
+/paper-checkstyle
+/.checkstyle
+/spaper-checkstyle/build.gradle.kts
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+test-plugin.settings.gradle.kts

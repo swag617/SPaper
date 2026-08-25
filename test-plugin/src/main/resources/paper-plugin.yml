@@ -1,0 +1,12 @@
+name: SPaper-Test-Plugin
+version: ${version}
+main: com.swag617.spaper.testplugin.TestPlugin
+description: SPaper Test Plugin
+author: swag617
+api-version: ${apiversion}
+load: STARTUP
+#bootstrapper: com.swag617.spaper.testplugin.TestPluginBootstrap
+#loader: com.swag617.spaper.testplugin.TestPluginLoader
+defaultPerm: FALSE
+permissions:
+dependencies:
