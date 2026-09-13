@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 19:26:15 -0400
+Subject: [PATCH] Server health monitoring: add /spaper health command and GUI
+ panel
+
+Adds a /spaper command hub (SPaperCommand/SPaperCommands, mirroring
+PaperCommand's base+subcommand permission pattern) with a health
+subcommand, and SPaperHealthPanel, a JList-based GUI panel cloning
+RAMDetails' pattern. Both read the shared SPaperHealthSnapshot from the
+minecraft-tree rather than gathering data themselves.
+
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed7f68c988abdf4362c5ae7c51a56d6517daa078
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -0,0 +1,124 @@
++package com.swag617.spaper.command;
++
++import com.swag617.spaper.SPaperConfig;
++import com.swag617.spaper.monitoring.SPaperHealthSnapshot;
++import java.text.DecimalFormat;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import net.kyori.adventure.text.Component;
++import org.bukkit.Bukkit;
++import org.bukkit.Location;
++import org.bukkit.command.Command;
++import org.bukkit.command.CommandSender;
++import org.bukkit.permissions.Permission;
++import org.bukkit.permissions.PermissionDefault;
++import org.bukkit.plugin.PluginManager;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++import static net.kyori.adventure.text.Component.text;
++import static net.kyori.adventure.text.format.NamedTextColor.GOLD;
++import static net.kyori.adventure.text.format.NamedTextColor.GRAY;
++import static net.kyori.adventure.text.format.NamedTextColor.GREEN;
++import static net.kyori.adventure.text.format.NamedTextColor.RED;
++import static net.kyori.adventure.text.format.NamedTextColor.YELLOW;
++
++/**
++ * SPaper's command hub, following {@code io.papermc.paper.command.PaperCommand}'s
++ * shape (base + per-subcommand permission, single class handling dispatch) but
++ * without its {@code PaperSubcommand}/map machinery, since a single subcommand
++ * doesn't need it yet - extract that structure if/when a second one shows up.
++ */
++@DefaultQualifier(NonNull.class)
++public final class SPaperCommand extends Command {
++    static final String BASE_PERM = "bukkit.command.spaper";
++    private static final DecimalFormat ONE_DECIMAL = new DecimalFormat("########0.0");
++    private static final DecimalFormat THREE_DECIMAL = new DecimalFormat("########0.000");
++
++    public SPaperCommand(final String name) {
++        super(name);
++        this.description = "SPaper related commands";
++        this.usageMessage = "/spaper health";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health");
++        final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
++        pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
++    }
++
++    private static boolean testPermission(final CommandSender sender, final String permission) {
++        if (sender.hasPermission(permission) || sender.hasPermission(BASE_PERM)) {
++            return true;
++        }
++        sender.sendMessage(Bukkit.permissionMessage());
++        return false;
++    }
++
++    @Override
++    public List<String> tabComplete(
++        final CommandSender sender,
++        final String alias,
++        final String[] args,
++        final Location location
++    ) throws IllegalArgumentException {
++        if (args.length <= 1) {
++            final String partial = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
++            return "health".startsWith(partial) ? List.of("health") : Collections.emptyList();
++        }
++        return Collections.emptyList();
++    }
++
++    @Override
++    public boolean execute(
++        final CommandSender sender,
++        final String commandLabel,
++        final String[] args
++    ) {
++        if (args.length == 0 || !args[0].equalsIgnoreCase("health")) {
++            sender.sendMessage(text("Usage: " + this.usageMessage, RED));
++            return false;
++        }
++
++        if (!testPermission(sender, BASE_PERM + ".health")) {
++            return true;
++        }
++
++        return this.executeHealth(sender);
++    }
++
++    private boolean executeHealth(final CommandSender sender) {
++        if (!SPaperConfig.healthCommandEnabled) {
++            sender.sendMessage(text("SPaper health monitoring is disabled (health.command-enabled in spaper.yml).", RED));
++            return true;
++        }
++
++        final SPaperHealthSnapshot snapshot = SPaperHealthSnapshot.capture();
++
++        final String[] tpsFormatted = new String[snapshot.tps().length];
++        for (int i = 0; i < snapshot.tps().length; i++) {
++            tpsFormatted[i] = ONE_DECIMAL.format(Math.min(Math.round(snapshot.tps()[i] * 100.0) / 100.0, 20.0));
++        }
++
++        sender.sendMessage(text("Server Health", GOLD));
++        sender.sendMessage(text(" TPS (1m/5m/15m): ", GRAY).append(text(String.join(", ", tpsFormatted))));
++        sender.sendMessage(text(" MSPT (avg): ", GRAY).append(msptColor(snapshot.averageTickTimeMs())).append(text(" ms")));
++        sender.sendMessage(text(" Memory: ", GRAY).append(text(
++            mb(snapshot.usedMemoryBytes()) + " / " + mb(snapshot.maxMemoryBytes()) + " mb (" + freePercent(snapshot) + "% free)")));
++        sender.sendMessage(text(" Entities: ", GRAY).append(text(snapshot.totalEntities() + " across " + snapshot.worldCount() + " worlds")));
++        sender.sendMessage(text(" Loaded chunks: ", GRAY).append(text(snapshot.totalLoadedChunks() + " across " + snapshot.worldCount() + " worlds")));
++        sender.sendMessage(text(" Players online: ", GRAY).append(text(String.valueOf(snapshot.totalPlayers()))));
++        return true;
++    }
++
++    private static long mb(final long bytes) {
++        return bytes / 1024L / 1024L;
++    }
++
++    private static long freePercent(final SPaperHealthSnapshot snapshot) {
++        return snapshot.maxMemoryBytes() == 0 ? 0 : snapshot.freeMemoryBytes() * 100L / snapshot.maxMemoryBytes();
++    }
++
++    private static Component msptColor(final double mspt) {
++        return text(THREE_DECIMAL.format(mspt), mspt >= 50 ? RED : mspt >= 40 ? YELLOW : GREEN);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommands.java b/src/main/java/com/swag617/spaper/command/SPaperCommands.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..af00c358a50613ed7c122703e68f88ddc3389199
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommands.java
+@@ -0,0 +1,21 @@
++package com.swag617.spaper.command;
++
++import net.minecraft.server.MinecraftServer;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Mirrors {@code io.papermc.paper.command.PaperCommands}' shape, kept entirely
++ * separate from that file so SPaper's own commands never touch upstream Paper's
++ * command-registration file - this stays a clean, droppable patch.
++ */
++@DefaultQualifier(NonNull.class)
++public final class SPaperCommands {
++
++    private SPaperCommands() {
++    }
++
++    public static void register(final MinecraftServer server) {
++        server.server.getCommandMap().register("spaper", "SPaper", new SPaperCommand("spaper"));
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/gui/SPaperHealthPanel.java b/src/main/java/com/swag617/spaper/gui/SPaperHealthPanel.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb0cd8ea629b63210f48fc9df16cfff58d3c4d2a
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/gui/SPaperHealthPanel.java
+@@ -0,0 +1,73 @@
++package com.swag617.spaper.gui;
++
++import com.swag617.spaper.monitoring.SPaperHealthSnapshot;
++import java.awt.Dimension;
++import java.util.Vector;
++import javax.swing.DefaultListCellRenderer;
++import javax.swing.DefaultListSelectionModel;
++import javax.swing.JList;
++import javax.swing.Timer;
++import javax.swing.border.EmptyBorder;
++
++/**
++ * Server GUI panel showing entity/chunk/player counts - deliberately NOT
++ * TPS/MSPT/memory, since {@link com.destroystokyo.paper.gui.GuiStatsComponent}
++ * (which sits directly above this in the same info dock) already shows those.
++ * Text-only, no custom-painted graph - cloned from
++ * {@link com.destroystokyo.paper.gui.RAMDetails}'s shape, minus the server-instance
++ * constructor argument, since this reads through the Bukkit-API-based
++ * {@link SPaperHealthSnapshot} rather than NMS internals directly.
++ */
++public final class SPaperHealthPanel extends JList<String> {
++    private final Timer timer;
++
++    public SPaperHealthPanel(final int pollIntervalMillis) {
++        setBorder(new EmptyBorder(0, 10, 0, 0));
++        setFixedCellHeight(20);
++        setOpaque(false);
++
++        final DefaultListCellRenderer renderer = new DefaultListCellRenderer();
++        renderer.setOpaque(false);
++        setCellRenderer(renderer);
++
++        setSelectionModel(new DefaultListSelectionModel() {
++            @Override
++            public void setAnchorSelectionIndex(final int anchorIndex) {
++            }
++
++            @Override
++            public void setLeadAnchorNotificationEnabled(final boolean flag) {
++            }
++
++            @Override
++            public void setLeadSelectionIndex(final int leadIndex) {
++            }
++
++            @Override
++            public void setSelectionInterval(final int index0, final int index1) {
++            }
++        });
++
++        this.timer = new Timer(pollIntervalMillis, event -> this.update());
++        this.timer.start();
++        this.update();
++    }
++
++    @Override
++    public Dimension getPreferredSize() {
++        return new Dimension(350, 60);
++    }
++
++    public void update() {
++        final SPaperHealthSnapshot snapshot = SPaperHealthSnapshot.capture();
++        final Vector<String> vector = new Vector<>();
++        vector.add("Entities: " + snapshot.totalEntities() + " (" + snapshot.worldCount() + " worlds)");
++        vector.add("Loaded chunks: " + snapshot.totalLoadedChunks() + " (" + snapshot.worldCount() + " worlds)");
++        vector.add("Players online: " + snapshot.totalPlayers());
++        setListData(vector);
++    }
++
++    public void close() {
++        this.timer.stop();
++    }
++}
