@@ -29,7 +29,9 @@ if (!file(".git").exists()) {
 }
 
 rootProject.name = "spaper"
-for (name in listOf("spaper-api", "spaper-server", "spaper-checkstyle")) {
+// SPaper - "spaper-checkstyle" dropped: that upstream infrastructure doesn't exist
+// at the 1.21.11 Paper commit this fork targets, and it was empty scaffolding anyway.
+for (name in listOf("spaper-api", "spaper-server")) {
     val projName = name.lowercase(Locale.ENGLISH)
     include(projName)
     findProject(":$projName")!!.projectDir = file(name)

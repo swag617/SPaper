@@ -3,7 +3,7 @@ import org.gradle.api.tasks.testing.logging.TestLogEvent
 
 plugins {
     java // TODO java launcher tasks
-    id("io.papermc.paperweight.patcher") version "2.0.0-beta.21"
+    id("io.papermc.paperweight.patcher") version "2.0.0-beta.19" // SPaper - matches the paperweight.core version 1.21.11-era Paper itself uses
 }
 
 val paperMavenPublicUrl = "https://repo.papermc.io/repository/maven-public/"
@@ -22,28 +22,17 @@ paperweight {
             outputFile = file("spaper-api/build.gradle.kts")
             patchFile = file("spaper-api/build.gradle.kts.patch")
         }
-        patchFile {
-            path = "paper-checkstyle/build.gradle.kts"
-            outputFile = file("spaper-checkstyle/build.gradle.kts")
-            patchFile = file("spaper-checkstyle/build.gradle.kts.patch")
-        }
         patchDir("paperApi") {
             upstreamPath = "paper-api"
             excludes = setOf("build.gradle.kts")
             patchesDir = file("spaper-api/paper-patches")
             outputDir = file("paper-api")
         }
-        patchDir("paperCheckstyle") {
-            upstreamPath = "paper-checkstyle"
-            excludes = setOf("build.gradle.kts")
-            patchesDir = file("spaper-checkstyle/paper-patches")
-            outputDir = file("paper-checkstyle")
-        }
-        patchDir("paperCheckstyleConfig") {
-            upstreamPath = ".checkstyle"
-            patchesDir = file("spaper-checkstyle/config-patches")
-            outputDir = file(".checkstyle")
-        }
+        // SPaper - paper-checkstyle/.checkstyle upstream wiring removed: neither exists
+        // at the 1.21.11 Paper commit this fork targets (that infrastructure is newer
+        // than 1.21.11), and SPaper had zero patches of its own against it anyway
+        // (spaper-checkstyle was empty scaffolding). Re-add if SPaper ever moves to a
+        // Paper commit new enough to have paper-checkstyle again.
     }
 }
 
@@ -53,13 +42,13 @@ subprojects {
 
     extensions.configure<JavaPluginExtension> {
         toolchain {
-            languageVersion = JavaLanguageVersion.of(25)
+            languageVersion = JavaLanguageVersion.of(21) // SPaper - match 1.21.11-era Paper's own Java requirement
         }
     }
 
     tasks.withType<JavaCompile> {
         options.encoding = Charsets.UTF_8.name()
-        options.release = 25
+        options.release = 21 // SPaper - match 1.21.11-era Paper's own Java requirement
         options.isFork = true
         options.compilerArgs.addAll(listOf("-Xlint:-deprecation", "-Xlint:-removal"))
     }
