@@ -36,6 +36,22 @@
          }
      }
  }
+@@ -162,7 +_,14 @@
+ 
+ val generateApiVersioningFile = tasks.register<GenerateApiVersioningFile>("generateApiVersioningFile") {
+     outputFile.set(layout.buildDirectory.file("apiVersioning.json"))
+-    projectVersion.set(project.version.toString())
++    // SPaper - report Bukkit.getBukkitVersion() in Paper's own classic "<mcVersion>-R0.1-SNAPSHOT"
++    // form instead of SPaper's own "<mcVersion>.build.N-channel" artifact version. Several plugins
++    // (e.g. ItemsAdder's bundled FastNbt library) split this string on "-" and look up the first
++    // token against a fixed list of known Minecraft versions; SPaper's own version scheme puts a
++    // ".build.N" suffix before that first dash, so the lookup silently fails and returns null.
++    // SPaper's real build version is unaffected everywhere else (artifact names, Implementation-
++    // Version, /version command, etc.) - only this API-visible field is respelled.
++    projectVersion.set(rootProject.providers.gradleProperty("apiVersion").map { "$it-R0.1-SNAPSHOT" })
+     apiVersion.set(rootProject.providers.gradleProperty("apiVersion"))
+ }
+ 
 @@ -182,8 +_,9 @@
  val services = objects.newInstance<Services>()
  

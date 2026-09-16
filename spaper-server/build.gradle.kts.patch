@@ -56,7 +56,7 @@
      implementation("ca.spottedleaf:concurrentutil:0.0.8")
      implementation("org.jline:jline-terminal-ffm:3.27.1") // use ffm on java 22+
      implementation("org.jline:jline-terminal-jni:3.27.1") // fall back to jni on java 21
-@@ -191,21 +_,21 @@
+@@ -191,21 +_,25 @@
          val git = Git(rootProject.layout.projectDirectory.path)
          val mcVersion = rootProject.providers.gradleProperty("mcVersion").get()
          val build = System.getenv("BUILD_NUMBER") ?: null
@@ -79,8 +79,12 @@
 -            "Brand-Id" to "papermc:paper",
 -            "Brand-Name" to "Paper",
 +            "Specification-Vendor" to "SPaper Team", // SPaper
-+            "Brand-Id" to "swag617:spaper", // SPaper
-+            "Brand-Name" to "SPaper", // SPaper
++            // SPaper - report Paper's own brand so version-sniffing plugins (e.g. ItemsAdder's
++            // NMS version detection) that check Bukkit.getName()/getVersion() against "Paper"
++            // keep working unmodified; SPaper's own identity still shows via Implementation/
++            // Specification-Title above and Git-Branch/Git-Commit below.
++            "Brand-Id" to "papermc:paper", // SPaper
++            "Brand-Name" to "Paper", // SPaper
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
