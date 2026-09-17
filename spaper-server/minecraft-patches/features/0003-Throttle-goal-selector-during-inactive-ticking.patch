@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 16 Sep 2026 21:50:14 -0400
+Subject: [PATCH] Throttle goal selector during inactive ticking
+
+Ported from Pufferfish (gg.pufferfish.pufferfish, ver/1.21 branch,
+0015-Throttle-goal-selector-during-inactive-ticking.patch), complementing
+DAB directly rather than duplicating it: DAB reduces how often distant/idle
+Mobs run inactiveTick() at all, but every inactiveTick() call that DOES
+happen still fully re-evaluates the goal selector every single time.
+This skips that re-evaluation on all but every Nth inactive tick (default
+20, configurable), so a mob that's merely idle - not yet distant enough
+for DAB's own throttling to touch it - doesn't pay full goal-selector cost
+on every tick either. Same "reduce non-critical AI work scaling with
+entity count" spirit as DAB, different subsystem (goal-selector
+re-evaluation frequency vs. inactiveTick() call frequency), and both
+stack together cleanly since they gate independent things.
+
+Configurable via spaper.yml: throttle-inactive-goal-selector.enabled,
+throttle-inactive-goal-selector.tick-rate.
+
+Adapted for SPaper's current source: Pufferfish's original hardcodes the
+skip rate at 20; made configurable like every other SPaper perf knob
+instead. No other structural drift from the original patch.
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 37c6289d809c364e09e996656effb324294de28c..bfbef5e76a7f89f5ec09d42896c98ea0d63e0594 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -82,6 +82,24 @@ public final class SPaperConfig {
+         }
+     }
+ 
++    // Throttle goal selector during inactive ticking (ported from Pufferfish) - complements
++    // DAB directly: DAB already reduces how often distant/idle Mobs run inactiveTick() at
++    // all, but every inactiveTick() call that DOES happen still re-evaluates the goal
++    // selector every single time. This skips that re-evaluation on all but every Nth
++    // inactive tick, so a mob that's merely idle (not yet distant enough for DAB to touch)
++    // doesn't pay full goal-selector cost on every tick either. Same "reduce non-critical
++    // AI work scaling with entity count" spirit as DAB, different subsystem.
++    public static boolean throttleInactiveGoalSelectorTick;
++    public static int throttleInactiveGoalSelectorTickRate;
++
++    private static void throttleInactiveGoalSelector() {
++        throttleInactiveGoalSelectorTick = getBoolean("throttle-inactive-goal-selector.enabled", true);
++        // SPaper - Pufferfish hardcoded this at 20 (skip 19 out of every 20 inactive-tick
++        // goal-selector re-evaluations); kept as the default here too but made configurable
++        // like every other SPaper perf knob.
++        throttleInactiveGoalSelectorTickRate = getInt("throttle-inactive-goal-selector.tick-rate", 20);
++    }
++
+     // Server health monitoring (/spaper health command + server GUI panel)
+     public static boolean healthCommandEnabled;
+     public static boolean healthGuiPanelEnabled;
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 19302568932ad8a6992c279b78a37cce78801fc7..bb8aca8bd6f93fa7011a549cc9a4bd446a58b197 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -217,13 +217,23 @@ public abstract class Mob extends LivingEntity implements EquipmentUser, Leashab
+         return this.lookControl;
+     }
+ 
++    // SPaper - throttle goal selector during inactive ticking (ported from Pufferfish)
++    private int spaperInactiveGoalSelectorCounter = 0;
+     // Paper start
+     @Override
+     public void inactiveTick() {
+         super.inactiveTick();
+-        if (this.goalSelector.inactiveTick(this.activatedPriority, true)) { // SPaper - DAB (ported from Pufferfish)
++        // SPaper start - throttle goal selector during inactive ticking (ported from Pufferfish)
++        // Only every Nth inactive tick actually re-evaluates the goal selector; the rest are
++        // skipped outright. This is separate from (and stacks with) DAB's own reduced
++        // inactiveTick() call frequency for distant entities - this throttle applies to every
++        // inactiveTick() call that DOES happen, distant or not.
++        boolean throttled = com.swag617.spaper.SPaperConfig.throttleInactiveGoalSelectorTick
++                && this.spaperInactiveGoalSelectorCounter++ % com.swag617.spaper.SPaperConfig.throttleInactiveGoalSelectorTickRate != 0;
++        if (this.goalSelector.inactiveTick(this.activatedPriority, true) && !throttled) { // SPaper - DAB (ported from Pufferfish) + throttle
+             this.goalSelector.tick();
+         }
++        // SPaper end - throttle goal selector during inactive ticking
+         if (this.targetSelector.inactiveTick(this.activatedPriority, true)) { // SPaper - DAB (ported from Pufferfish)
+             this.targetSelector.tick();
+         }
