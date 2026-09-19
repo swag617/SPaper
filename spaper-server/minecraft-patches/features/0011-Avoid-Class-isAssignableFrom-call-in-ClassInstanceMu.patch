@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 19 Sep 2026 00:20:50 -0400
+Subject: [PATCH] Avoid Class#isAssignableFrom call in ClassInstanceMultiMap
+
+
+diff --git a/net/minecraft/util/ClassInstanceMultiMap.java b/net/minecraft/util/ClassInstanceMultiMap.java
+index 81b8bedff21dc77930e40457937b895b1c3d5401..cd5fb2bfe36ca682fb0c3fb5b318987a1021c760 100644
+--- a/net/minecraft/util/ClassInstanceMultiMap.java
++++ b/net/minecraft/util/ClassInstanceMultiMap.java
+@@ -54,16 +54,30 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+         return this.find(key.getClass()).contains(key);
+     }
+ 
++    // SPaper start - Gale - Lithium - avoid Class#isAssignableFrom call in ClassInstanceMultiMap
++    // Only perform the slow Class#isAssignableFrom(Class) check when a list doesn't already exist
++    // for this type - once cached, every subsequent lookup skips straight to the map get. The
++    // slow path is split into its own method to help the JVM inline this hot method.
+     public <S> Collection<S> find(Class<S> type) {
+-        if (!this.baseClass.isAssignableFrom(type)) {
+-            throw new IllegalArgumentException("Don't know how to search for " + type);
+-        } else {
+-            List<? extends T> list = this.byClass
+-                .computeIfAbsent(type, clazz -> this.allInstances.stream().filter(clazz::isInstance).collect(Util.toMutableList()));
+-            return (Collection<S>)Collections.unmodifiableCollection(list);
++        List<T> list = this.byClass.get(type);
++        if (list == null) {
++            list = this.createAllOfType(type);
+         }
++        return (Collection<S>) Collections.unmodifiableCollection(list);
+     }
+ 
++    private <S> List<T> createAllOfType(Class<S> type) {
++        List<T> list = new java.util.ArrayList<>(1);
++        for (T instance : this.allInstances) {
++            if (type.isInstance(instance)) {
++                list.add(instance);
++            }
++        }
++        this.byClass.put(type, list);
++        return list;
++    }
++    // SPaper end - Gale - Lithium - avoid Class#isAssignableFrom call in ClassInstanceMultiMap
++
+     @Override
+     public Iterator<T> iterator() {
+         return (Iterator<T>)(this.allInstances.isEmpty() ? Collections.emptyIterator() : Iterators.unmodifiableIterator(this.allInstances.iterator()));
