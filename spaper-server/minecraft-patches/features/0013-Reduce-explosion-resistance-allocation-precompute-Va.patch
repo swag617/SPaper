@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Tue, 22 Sep 2026 20:14:02 -0400
+Subject: [PATCH] Reduce explosion-resistance allocation, precompute VarLong
+ sizes, share block-destruction packet
+
+- EntityBasedExplosionDamageCalculator: avoid lambda+Optional allocation when
+  the effective resistance matches the base value (Gale, based on Lithium)
+- VarLong#getByteSize: precomputed exact-length table indexed by leading-zero
+  count, mirroring the optimization Paper already applied to VarInt but never
+  extended to VarLong (Gale, based on Velocity)
+- ServerLevel#destroyBlockProgress: build one ClientboundBlockDestructionPacket
+  and share it across every recipient instead of allocating one per player
+  (Gale, based on SportPaper)
+
+diff --git a/net/minecraft/network/VarLong.java b/net/minecraft/network/VarLong.java
+index 9e484543d5f21da8ee166c36e399b545a8ac9e81..4d97d37a247c368138aa28ecf0333dc83a252be2 100644
+--- a/net/minecraft/network/VarLong.java
++++ b/net/minecraft/network/VarLong.java
+@@ -8,7 +8,22 @@ public class VarLong {
+     private static final int CONTINUATION_BIT_MASK = 128;
+     private static final int DATA_BITS_PER_BYTE = 7;
+ 
++    // Precomputed exact byte length per leading-zero count, mirroring the same optimization
++    // Paper already applied to VarInt#getByteSize (ported from Gale, based on Velocity) - avoids
++    // looping up to 9 times per call on this hot packet-writing path.
++    private static final int[] VARLONG_EXACT_BYTE_LENGTHS = new int[65];
++    static {
++        for (int i = 0; i < 64; ++i) {
++            VARLONG_EXACT_BYTE_LENGTHS[i] = (64 - i + 6) / 7;
++        }
++        VARLONG_EXACT_BYTE_LENGTHS[64] = 1; // Special case for the number 0.
++    }
++
+     public static int getByteSize(long data) {
++        return VARLONG_EXACT_BYTE_LENGTHS[Long.numberOfLeadingZeros(data)];
++    }
++
++    public static int getByteSizeOld(long data) {
+         for (int i = 1; i < MAX_VARLONG_SIZE; i++) {
+             if ((data & -1L << i * 7) == 0L) {
+                 return i;
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 1afb4dc1d7f0a9dc037054c5612bd67b78bc4b4b..f6144ba4aeacd69904e07e496abb9ed707f891e8 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1702,6 +1702,10 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                 .callEvent();
+         }
+         // Paper end - Add BlockBreakProgressUpdateEvent
++        // Build the packet once and share it across every recipient instead of allocating a new
++        // one per player (ported from Gale, based on SportPaper) - this fires on every block-break
++        // progress tick while any player is mining, for every other nearby player.
++        ClientboundBlockDestructionPacket packet = new ClientboundBlockDestructionPacket(breakerId, pos, progress);
+         for (ServerPlayer serverPlayer : this.server.getPlayerList().getPlayers()) {
+             if (serverPlayer.level() == this && serverPlayer.getId() != breakerId) {
+                 double d = pos.getX() - serverPlayer.getX();
+@@ -1713,7 +1717,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                 }
+                 // CraftBukkit end
+                 if (d * d + d1 * d1 + d2 * d2 < 1024.0) {
+-                    serverPlayer.connection.send(new ClientboundBlockDestructionPacket(breakerId, pos, progress));
++                    serverPlayer.connection.send(packet);
+                 }
+             }
+         }
+diff --git a/net/minecraft/world/level/EntityBasedExplosionDamageCalculator.java b/net/minecraft/world/level/EntityBasedExplosionDamageCalculator.java
+index b1ee207527d1bf43bcc1c9d2c2a1ae2ad7993371..7f3663d5eef1feb4ddc90ca2f1d61cdd6780e195 100644
+--- a/net/minecraft/world/level/EntityBasedExplosionDamageCalculator.java
++++ b/net/minecraft/world/level/EntityBasedExplosionDamageCalculator.java
+@@ -15,8 +15,18 @@ public class EntityBasedExplosionDamageCalculator extends ExplosionDamageCalcula
+ 
+     @Override
+     public Optional<Float> getBlockExplosionResistance(Explosion explosion, BlockGetter level, BlockPos pos, BlockState state, FluidState fluid) {
+-        return super.getBlockExplosionResistance(explosion, level, pos, state, fluid)
+-            .map(resistance -> this.source.getBlockExplosionResistance(explosion, level, pos, state, fluid, resistance));
++        // Avoid a lambda + Optional allocation on the common path where the block's own resistance
++        // isn't overridden by this entity source: only allocate a new Optional when the effective
++        // resistance actually differs from the base value (ported from Gale, based on Lithium).
++        Optional<Float> baseResistance = super.getBlockExplosionResistance(explosion, level, pos, state, fluid);
++        if (baseResistance.isPresent()) {
++            float resistance = baseResistance.get();
++            float effectiveResistance = this.source.getBlockExplosionResistance(explosion, level, pos, state, fluid, resistance);
++            if (effectiveResistance != resistance) {
++                return Optional.of(effectiveResistance);
++            }
++        }
++        return baseResistance;
+     }
+ 
+     @Override
