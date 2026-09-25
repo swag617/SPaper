@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 17:02:42 -0400
+Subject: [PATCH] Publish SPaperHealthService via SPaperAPI for plugin
+ consumption
+
+Adds SPaperHealthServiceImpl, mapping the internal
+SPaperHealthSnapshot record and SPaper's fixed list of active
+performance patches onto the new spaper-api public types, and
+registers it from DedicatedServer's startup right after
+SPaperCommands.register(this).
+
+diff --git a/com/swag617/spaper/monitoring/SPaperHealthServiceImpl.java b/com/swag617/spaper/monitoring/SPaperHealthServiceImpl.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..61414593d5d387d99201f212d7802089b6d8c41b
+--- /dev/null
++++ b/com/swag617/spaper/monitoring/SPaperHealthServiceImpl.java
+@@ -0,0 +1,101 @@
++// SPaper start - publish SPaperHealthService for plugin consumption
++package com.swag617.spaper.monitoring;
++
++import com.swag617.spaper.SPaperConfig;
++import com.swag617.spaper.api.PatchInfo;
++import com.swag617.spaper.api.SPaperHealthService;
++import java.util.List;
++
++/**
++ * Maps the internal {@link SPaperHealthSnapshot} record onto the public {@code spaper-api}
++ * {@link com.swag617.spaper.api.SPaperHealthSnapshot} DTO, and reports SPaper's fixed list of
++ * active performance patches, so plugins never need to depend on this internal class or the
++ * minecraft-tree record directly.
++ *
++ * <p>Registered once with {@link com.swag617.spaper.api.SPaperAPI#registerHealthService} from
++ * {@code DedicatedServer}'s startup, immediately after {@code SPaperCommands.register(this)} -
++ * by which point {@link SPaperConfig#load()} has already run, so the config-backed {@link
++ * PatchInfo} values below reflect the real configured state.</p>
++ */
++public final class SPaperHealthServiceImpl implements SPaperHealthService {
++
++    // Hand-maintained; keep in sync with spaper-server/minecraft-patches/features and
++    // spaper-server/paper-patches/features as patches are added or removed. See PatchInfo's
++    // javadoc for why this isn't introspected dynamically - v1 scope is a static list only.
++    private static final List<PatchInfo> ACTIVE_PATCHES = List.of(
++            new PatchInfo(
++                    "Dynamic Activation of Brain",
++                    "Scales how often distant entities tick their AI goal/target selectors and brain, based on distance from the nearest player.",
++                    "Pufferfish", "dab.enabled", String.valueOf(SPaperConfig.dabEnabled)),
++            new PatchInfo(
++                    "Server health monitoring",
++                    "Shared TPS/MSPT/memory/entity/chunk snapshot backing /spaper health and the server GUI panel.",
++                    "Custom", "health.command-enabled", String.valueOf(SPaperConfig.healthCommandEnabled)),
++            new PatchInfo(
++                    "Throttle goal selector during inactive ticking",
++                    "Skips re-evaluating idle mobs' goal selector on all but every Nth inactive tick.",
++                    "Pufferfish", "throttle-inactive-goal-selector.enabled", String.valueOf(SPaperConfig.throttleInactiveGoalSelectorTick)),
++            new PatchInfo(
++                    "Cache climbing check for activation",
++                    "Caches the climbable/jumping/hurt/effects activation check instead of recomputing it on every activation pass.",
++                    "Pufferfish"),
++            new PatchInfo(
++                    "Initialize line of sight cache with low capacity",
++                    "Starts each mob's line-of-sight cache map at a smaller initial capacity to cut per-mob memory overhead.",
++                    "Gale"),
++            new PatchInfo(
++                    "Reduce line of sight updates and cache lookups",
++                    "Spreads line-of-sight cache eviction over several ticks instead of clearing it every tick.",
++                    "Gale", "reduce-line-of-sight-updates.interval", String.valueOf(SPaperConfig.reduceLineOfSightUpdatesInterval)),
++            new PatchInfo(
++                    "Use linked map for ChunkMap's entity trackers",
++                    "Swaps the entity tracker map to a linked hash map for faster full iteration.",
++                    "Gale"),
++            new PatchInfo(
++                    "Skip unnecessary mob spawning computations",
++                    "Skips per-tick mob-category spawn bookkeeping on ticks where no spawn category is due.",
++                    "Gale"),
++            new PatchInfo(
++                    "Check frozen ticks before landing-block lookup",
++                    "Short-circuits the landing-block lookup in tryAddFrost when the entity isn't freezing.",
++                    "Gale"),
++            new PatchInfo(
++                    "Store mob counts in an array; skip secondary POI sensor if absent",
++                    "Replaces a mob-count map with a flat array and skips the secondary POI sensor when no relevant POI exists.",
++                    "Gale"),
++            new PatchInfo(
++                    "Avoid Class#isAssignableFrom in ClassInstanceMultiMap",
++                    "Avoids a reflective isAssignableFrom call on the hot entity-lookup path.",
++                    "Gale"),
++            new PatchInfo(
++                    "Port two independent Gale micro-opts",
++                    "Short-circuits a skull-type check and adds fast-path item-equality shortcuts.",
++                    "Gale"),
++            new PatchInfo(
++                    "Reduce explosion-resistance allocation",
++                    "Cuts allocations in explosion damage calculation and VarLong size computation, and shares one block-destruction packet across viewers.",
++                    "Gale")
++    );
++
++    @Override
++    public com.swag617.spaper.api.SPaperHealthSnapshot getSnapshot() {
++        final SPaperHealthSnapshot snapshot = SPaperHealthSnapshot.capture();
++        return new com.swag617.spaper.api.SPaperHealthSnapshot(
++                snapshot.tps(),
++                snapshot.averageTickTimeMs(),
++                snapshot.usedMemoryBytes(),
++                snapshot.freeMemoryBytes(),
++                snapshot.maxMemoryBytes(),
++                snapshot.totalEntities(),
++                snapshot.totalLoadedChunks(),
++                snapshot.totalPlayers(),
++                snapshot.worldCount()
++        );
++    }
++
++    @Override
++    public List<PatchInfo> getActivePatches() {
++        return ACTIVE_PATCHES;
++    }
++}
++// SPaper end - publish SPaperHealthService for plugin consumption
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index 39a274db68211fc7570b56070ab3087255f0eef2..c57ed81fd4ea466ddda7e2c6ffe24b0ca8e33c6e 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -274,6 +274,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         thread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+         io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
+         com.swag617.spaper.command.SPaperCommands.register(this); // SPaper - setup /spaper command
++        com.swag617.spaper.api.SPaperAPI.registerHealthService(new com.swag617.spaper.monitoring.SPaperHealthServiceImpl()); // SPaper - publish SPaperHealthService for plugins
+         this.server.spark.registerCommandBeforePlugins(this.server); // Paper - spark
+         com.destroystokyo.paper.Metrics.PaperMetrics.startMetrics(); // Paper - start metrics
+         com.destroystokyo.paper.VersionHistoryManager.INSTANCE.getClass(); // Paper - load version history now

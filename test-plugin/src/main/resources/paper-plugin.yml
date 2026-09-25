@@ -1,12 +1,15 @@
-name: SPaper-Test-Plugin
+name: SPaperDashboard
 version: ${version}
-main: com.swag617.spaper.testplugin.TestPlugin
-description: SPaper Test Plugin
+main: com.swag617.spaper.dashboard.SPaperDashboardPlugin
+description: Read-only web dashboard for SPaper's /spaper health command and active performance patches, served through SwagAPI's shared web panel.
 author: swag617
 api-version: ${apiversion}
-load: STARTUP
-#bootstrapper: com.swag617.spaper.testplugin.TestPluginBootstrap
-#loader: com.swag617.spaper.testplugin.TestPluginLoader
+load: POSTWORLD
 defaultPerm: FALSE
 permissions:
 dependencies:
+  server:
+    SwagAPI:
+      load: BEFORE
+      required: false
+      join-classpath: true

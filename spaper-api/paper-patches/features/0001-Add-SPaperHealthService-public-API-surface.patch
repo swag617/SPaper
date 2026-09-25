@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 17:02:42 -0400
+Subject: [PATCH] Add SPaperHealthService public API surface
+
+Adds com.swag617.spaper.api.SPaperHealthService, SPaperHealthSnapshot
+(a mirrored DTO, since spaper-api cannot depend on the internal
+minecraft-tree record), PatchInfo, and SPaperAPI (a static holder
+SPaper's server-side code uses to publish the implementation at
+startup, since server-side code is not itself a Plugin and cannot
+register directly with Bukkit's ServicesManager).
+
+diff --git a/src/main/java/com/swag617/spaper/api/PatchInfo.java b/src/main/java/com/swag617/spaper/api/PatchInfo.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2987c6534bdf97cfccafeb95c5462e4860dd1fc3
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/api/PatchInfo.java
+@@ -0,0 +1,36 @@
++// SPaper start - server health monitoring API
++package com.swag617.spaper.api;
++
++import org.jspecify.annotations.NullMarked;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Describes one of SPaper's active performance patches, exposed to plugins via
++ * {@link SPaperHealthService#getActivePatches()}.
++ *
++ * <p>v1 is a static, hand-maintained list (see the implementation SPaper's server-side code
++ * registers via {@link SPaperAPI#registerHealthService}) rather than any kind of dynamic patch
++ * introspection - there is no runtime mechanism to enumerate which source patches contributed
++ * to the running jar, so the list is simply kept in sync by hand as patches are added or
++ * removed under {@code spaper-server/minecraft-patches/features} and {@code
++ * spaper-server/paper-patches/features}.</p>
++ *
++ * @param name short human-readable patch name
++ * @param description one-line summary of what the patch does
++ * @param source where the patch originated: {@code "Gale"}, {@code "Pufferfish"}, or {@code "Custom"} (SPaper's own)
++ * @param configKey the {@code spaper.yml} key controlling this patch, or {@code null} if it isn't runtime-configurable
++ * @param configValue the current value of {@code configKey} as a display string, or {@code null} if {@code configKey} is {@code null}
++ */
++@NullMarked
++public record PatchInfo(
++        String name,
++        String description,
++        String source,
++        @Nullable String configKey,
++        @Nullable String configValue
++) {
++    public PatchInfo(String name, String description, String source) {
++        this(name, description, source, null, null);
++    }
++}
++// SPaper end - server health monitoring API
+diff --git a/src/main/java/com/swag617/spaper/api/SPaperAPI.java b/src/main/java/com/swag617/spaper/api/SPaperAPI.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b270befc6d8d9e35cd6e925f632a30e8ea3c5edb
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/api/SPaperAPI.java
+@@ -0,0 +1,49 @@
++// SPaper start - server health monitoring API
++package com.swag617.spaper.api;
++
++import org.jspecify.annotations.NullMarked;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Static entry point SPaper's own server-side code uses to publish {@link SPaperHealthService}
++ * (and any future SPaper API services) once at startup.
++ *
++ * <p>Plugins generally should not read {@link #getHealthService()} directly. It exists so a
++ * SPaper-provided bridge plugin (e.g. SPaperDashboard) can pull the service off this holder and
++ * register it with Bukkit's {@code ServicesManager} under itself, making it generically
++ * discoverable by every other plugin via {@code ServicesManager.getRegistration(...)} - without
++ * requiring SPaper's core (which is not itself a {@code Plugin}) to fabricate a fake plugin
++ * owner just to call {@code ServicesManager.register(...)} directly. Once some plugin has done
++ * that registration, prefer {@code Bukkit.getServicesManager().getRegistration(SPaperHealthService.class)}
++ * over this class.</p>
++ */
++@NullMarked
++public final class SPaperAPI {
++
++    private static volatile @Nullable SPaperHealthService healthService;
++
++    private SPaperAPI() {
++    }
++
++    /**
++     * Called once by SPaper's server-side startup code to publish its {@link SPaperHealthService}
++     * implementation. Not intended to be called by plugins.
++     *
++     * @param service the implementation to publish
++     */
++    public static void registerHealthService(SPaperHealthService service) {
++        healthService = service;
++    }
++
++    /**
++     * Returns the {@link SPaperHealthService} SPaper's server-side code published at startup, or
++     * {@code null} if it hasn't registered yet (should not happen once the server has finished
++     * starting).
++     *
++     * @return the health service, or {@code null}
++     */
++    public static @Nullable SPaperHealthService getHealthService() {
++        return healthService;
++    }
++}
++// SPaper end - server health monitoring API
+diff --git a/src/main/java/com/swag617/spaper/api/SPaperHealthService.java b/src/main/java/com/swag617/spaper/api/SPaperHealthService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3874ae95eea33452836d5d0b0777e62511c9885
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/api/SPaperHealthService.java
+@@ -0,0 +1,44 @@
++// SPaper start - server health monitoring API
++package com.swag617.spaper.api;
++
++import java.util.List;
++import org.jspecify.annotations.NullMarked;
++
++/**
++ * Public API for reading SPaper's server-health snapshot and its list of active performance
++ * patches, for consumption by any plugin (e.g. a web dashboard).
++ *
++ * <p>Obtain the currently-registered implementation from Bukkit's {@code ServicesManager}
++ * (registered there by SPaper's own bridge plugin, e.g. SPaperDashboard, if installed):
++ * <pre>{@code
++ * RegisteredServiceProvider<SPaperHealthService> rsp =
++ *         Bukkit.getServicesManager().getRegistration(SPaperHealthService.class);
++ * if (rsp != null) {
++ *     SPaperHealthService health = rsp.getProvider();
++ * }
++ * }</pre>
++ * See {@link SPaperAPI} for the lower-level static holder SPaper's server-side code uses to
++ * publish the implementation at startup, before any plugin has had a chance to register it
++ * with the ServicesManager itself.</p>
++ */
++@NullMarked
++public interface SPaperHealthService {
++
++    /**
++     * Returns the current server health snapshot. Cheap and safe to call from any thread - the
++     * implementation never gathers data on the calling thread, it just returns the last value
++     * produced on the main thread at SPaper's configured poll interval
++     * ({@code health.poll-interval-millis} in {@code spaper.yml}).
++     *
++     * @return the current health snapshot
++     */
++    SPaperHealthSnapshot getSnapshot();
++
++    /**
++     * Returns the fixed list of SPaper's currently active performance patches.
++     *
++     * @return an unmodifiable list of active patches
++     */
++    List<PatchInfo> getActivePatches();
++}
++// SPaper end - server health monitoring API
+diff --git a/src/main/java/com/swag617/spaper/api/SPaperHealthSnapshot.java b/src/main/java/com/swag617/spaper/api/SPaperHealthSnapshot.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..680bd4d7f29d090170dd3175bbd163705d948d0f
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/api/SPaperHealthSnapshot.java
+@@ -0,0 +1,41 @@
++// SPaper start - server health monitoring API
++package com.swag617.spaper.api;
++
++import org.jspecify.annotations.NullMarked;
++
++/**
++ * Immutable, cheap-to-query snapshot of server health data, exposed to plugins via
++ * {@link SPaperHealthService#getSnapshot()}.
++ *
++ * <p>Mirrors the shape of SPaper's internal {@code com.swag617.spaper.monitoring.SPaperHealthSnapshot}
++ * record (which backs the {@code /spaper health} command and the server GUI panel). The two
++ * types are kept separate deliberately: this one lives in {@code spaper-api} so plugins can
++ * compile against it without depending on SPaper's internal server-tree classes (which aren't
++ * on any plugin's classpath), while the internal record stays in the Minecraft source tree
++ * where the data is actually gathered. {@link SPaperHealthService}'s implementation maps one
++ * onto the other on every call.</p>
++ *
++ * @param tps 1-minute/5-minute/15-minute TPS, same order and values as {@code Bukkit#getTPS()}
++ * @param averageTickTimeMs average tick time in milliseconds (MSPT)
++ * @param usedMemoryBytes JVM heap bytes currently in use
++ * @param freeMemoryBytes JVM heap bytes currently free
++ * @param maxMemoryBytes JVM heap bytes available at maximum
++ * @param totalEntities total entity count across all loaded worlds
++ * @param totalLoadedChunks total loaded chunk count across all loaded worlds
++ * @param totalPlayers total online player count
++ * @param worldCount number of loaded worlds
++ */
++@NullMarked
++public record SPaperHealthSnapshot(
++        double[] tps,
++        double averageTickTimeMs,
++        long usedMemoryBytes,
++        long freeMemoryBytes,
++        long maxMemoryBytes,
++        int totalEntities,
++        int totalLoadedChunks,
++        int totalPlayers,
++        int worldCount
++) {
++}
++// SPaper end - server health monitoring API

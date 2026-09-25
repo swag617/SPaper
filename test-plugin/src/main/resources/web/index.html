@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SPaper Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-border: #262b35;
+    --text: #e6e9ef;
+    --muted: #8b93a3;
+    --accent: #5b8cff;
+    --good: #3ecf8e;
+    --warn: #f2b53c;
+    --bad: #f2495c;
+    --gale: #5b8cff;
+    --pufferfish: #f2b53c;
+    --custom: #b98cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 24px 16px 48px;
+  }
+  h1 {
+    font-size: 20px;
+    font-weight: 600;
+    margin: 0 0 4px;
+  }
+  .subtitle {
+    color: var(--muted);
+    font-size: 13px;
+    margin: 0 0 24px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px;
+    max-width: 960px;
+    margin: 0 auto 28px;
+  }
+  .tile {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .tile .label {
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: 6px;
+  }
+  .tile .value {
+    font-size: 22px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .tile .value.small { font-size: 15px; font-weight: 500; }
+  .bar-track {
+    margin-top: 8px;
+    height: 6px;
+    border-radius: 3px;
+    background: #262b35;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 3px;
+    background: var(--accent);
+    transition: width 0.4s ease;
+  }
+  .container {
+    max-width: 960px;
+    margin: 0 auto;
+  }
+  .section-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 28px 0 12px;
+    color: var(--text);
+  }
+  .patch-group {
+    margin-bottom: 18px;
+  }
+  .patch-group-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .patch-list {
+    display: grid;
+    gap: 8px;
+  }
+  .patch {
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 8px;
+    padding: 10px 14px;
+  }
+  .patch-name {
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 2px;
+  }
+  .patch-desc {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+  .patch-config {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .status-line {
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    margin-top: 32px;
+  }
+  .status-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--good);
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .status-dot.offline { background: var(--bad); }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>SPaper Dashboard</h1>
+  <p class="subtitle">Live server health from <code>/spaper health</code>, plus SPaper's active performance patches. Read-only, refreshes every 2 seconds.</p>
+
+  <div class="grid">
+    <div class="tile">
+      <div class="label">TPS (1m / 5m / 15m)</div>
+      <div class="value small" id="tpsValue">-- / -- / --</div>
+    </div>
+    <div class="tile">
+      <div class="label">MSPT</div>
+      <div class="value" id="msptValue">--</div>
+    </div>
+    <div class="tile">
+      <div class="label">Memory</div>
+      <div class="value small" id="memValue">-- / -- MB</div>
+      <div class="bar-track"><div class="bar-fill" id="memBar" style="width:0%"></div></div>
+    </div>
+    <div class="tile">
+      <div class="label">Entities</div>
+      <div class="value" id="entitiesValue">--</div>
+    </div>
+    <div class="tile">
+      <div class="label">Loaded Chunks</div>
+      <div class="value" id="chunksValue">--</div>
+    </div>
+    <div class="tile">
+      <div class="label">Players Online</div>
+      <div class="value" id="playersValue">--</div>
+    </div>
+  </div>
+
+  <div class="section-title">Active Performance Patches</div>
+  <div id="patchGroups"></div>
+
+  <div class="status-line"><span class="status-dot" id="statusDot"></span><span id="statusText">Connecting...</span></div>
+</div>
+
+<script>
+(function () {
+  var GROUP_ORDER = ["Gale", "Pufferfish", "Custom"];
+  var GROUP_COLOR = { Gale: "var(--gale)", Pufferfish: "var(--pufferfish)", Custom: "var(--custom)" };
+  var patchesRendered = false;
+
+  function tpsColor(v) {
+    if (v >= 19) return "var(--good)";
+    if (v >= 16) return "var(--warn)";
+    return "var(--bad)";
+  }
+
+  function msptColor(v) {
+    if (v < 40) return "var(--good)";
+    if (v < 50) return "var(--warn)";
+    return "var(--bad)";
+  }
+
+  function renderPatches(patches) {
+    if (patchesRendered) return;
+    patchesRendered = true;
+
+    var groups = {};
+    patches.forEach(function (p) {
+      (groups[p.source] = groups[p.source] || []).push(p);
+    });
+
+    var order = GROUP_ORDER.concat(Object.keys(groups).filter(function (k) { return GROUP_ORDER.indexOf(k) === -1; }));
+    var container = document.getElementById("patchGroups");
+    container.innerHTML = "";
+
+    order.forEach(function (source) {
+      var list = groups[source];
+      if (!list || !list.length) return;
+
+      var groupEl = document.createElement("div");
+      groupEl.className = "patch-group";
+
+      var header = document.createElement("div");
+      header.className = "patch-group-header";
+      header.innerHTML = '<span class="dot" style="background:' + (GROUP_COLOR[source] || "var(--muted)") + '"></span>' +
+          source + ' <span style="color:var(--muted);font-weight:400">(' + list.length + ')</span>';
+      groupEl.appendChild(header);
+
+      var listEl = document.createElement("div");
+      listEl.className = "patch-list";
+      list.forEach(function (p) {
+        var item = document.createElement("div");
+        item.className = "patch";
+        var configHtml = "";
+        if (p.configKey) {
+          configHtml = '<div class="patch-config">' + p.configKey + ' = ' + p.configValue + '</div>';
+        }
+        item.innerHTML = '<div class="patch-name">' + escapeHtml(p.name) + '</div>' +
+            '<div class="patch-desc">' + escapeHtml(p.description) + '</div>' + configHtml;
+        listEl.appendChild(item);
+      });
+      groupEl.appendChild(listEl);
+      container.appendChild(groupEl);
+    });
+  }
+
+  function escapeHtml(s) {
+    var div = document.createElement("div");
+    div.textContent = s;
+    return div.innerHTML;
+  }
+
+  function refresh() {
+    fetch("api/health", { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (data) {
+        if (!data.success) throw new Error(data.message || "Unknown error");
+        var h = data.health;
+
+        document.getElementById("tpsValue").textContent =
+            h.tps.oneMin.toFixed(1) + " / " + h.tps.fiveMin.toFixed(1) + " / " + h.tps.fifteenMin.toFixed(1);
+        document.getElementById("tpsValue").style.color = tpsColor(h.tps.oneMin);
+
+        document.getElementById("msptValue").textContent = h.msptMs.toFixed(2) + " ms";
+        document.getElementById("msptValue").style.color = msptColor(h.msptMs);
+
+        document.getElementById("memValue").textContent = h.memory.usedMb + " / " + h.memory.maxMb + " MB (" + h.memory.usedPercent + "%)";
+        document.getElementById("memBar").style.width = Math.min(h.memory.usedPercent, 100) + "%";
+
+        document.getElementById("entitiesValue").textContent = h.entities + " (" + h.worldCount + " worlds)";
+        document.getElementById("chunksValue").textContent = h.loadedChunks;
+        document.getElementById("playersValue").textContent = h.players;
+
+        renderPatches(h.patches);
+
+        document.getElementById("statusDot").className = "status-dot";
+        document.getElementById("statusText").textContent = "Connected - updated " + new Date().toLocaleTimeString();
+      })
+      .catch(function (err) {
+        document.getElementById("statusDot").className = "status-dot offline";
+        document.getElementById("statusText").textContent = "Disconnected: " + err.message;
+      });
+  }
+
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>
