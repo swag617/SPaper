@@ -54,6 +54,14 @@ manifest.mf
 
 /spaper-server/build.gradle.kts
 /spaper-server/src/minecraft
+
+# Generated per-file patches representing Paper's own upstream vanilla source/resource
+# modifications (regenerated fresh by rebuildMinecraft*Patches from the decompiled/mache
+# source tree) - not SPaper-specific, never meant to be tracked (only minecraft-patches/
+# features/ holds SPaper's own deliberate patches). A full applyAllPatches/rebuild run can
+# populate these with 1000+ files; only ever commit real content under features/.
+/spaper-server/minecraft-patches/sources
+/spaper-server/minecraft-patches/resources
 /paper-server
 /spaper-api/build.gradle.kts
 /paper-api
