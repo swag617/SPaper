@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 26 Sep 2026 09:26:35 -0400
+Subject: [PATCH] Port 2 Pufferfish patches: single-chunk enderman teleport
+ lookup, skip unloaded chunks in block-search goal
+
+
+diff --git a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
+index 7e70c7bee633c54497d1cd2854dd60f4fb5ff160..094d541f5550c0ca6ce00a6d42d2ebf26678e509 100644
+--- a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
++++ b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
+@@ -119,6 +119,7 @@ public abstract class MoveToBlockGoal extends Goal {
+                 for (int i4 = 0; i4 <= i3; i4 = i4 > 0 ? -i4 : 1 - i4) {
+                     for (int i5 = i4 < i3 && i4 > -i3 ? i3 : 0; i5 <= i3; i5 = i5 > 0 ? -i5 : 1 - i5) {
+                         mutableBlockPos.setWithOffset(blockPos, i4, i2 - 1, i5);
++                        if (!this.mob.level().hasChunkAt(mutableBlockPos)) continue; // SPaper - skip unloaded chunks during block search (ported from Pufferfish 0013, fixes upstream Paper#6045 - this search radius can legitimately reach into unloaded chunks, forcing them to load just to be evaluated as an invalid target)
+                         if (this.mob.isWithinHome(mutableBlockPos) && this.isValidTarget(this.mob.level(), mutableBlockPos)) {
+                             this.blockPos = mutableBlockPos;
+                             this.mob.movingTarget = mutableBlockPos == BlockPos.ZERO ? null : mutableBlockPos.immutable(); // Paper
+diff --git a/net/minecraft/world/entity/monster/EnderMan.java b/net/minecraft/world/entity/monster/EnderMan.java
+index 6516cccada06a9a7d3d743929712970fe0a2b8c8..74a3e444a93855b40ea9f151c0551d528fa1b381 100644
+--- a/net/minecraft/world/entity/monster/EnderMan.java
++++ b/net/minecraft/world/entity/monster/EnderMan.java
+@@ -300,11 +300,22 @@ public class EnderMan extends Monster implements NeutralMob {
+     private boolean teleport(double x, double y, double z) {
+         BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos(x, y, z);
+ 
+-        while (mutableBlockPos.getY() > this.level().getMinY() && !this.level().getBlockState(mutableBlockPos).blocksMotion()) {
++        // SPaper start - single chunk lookup for teleport target scan (ported from Pufferfish 0010)
++        // The Y-only descent loop below never leaves the starting X/Z column, so every getBlockState
++        // call in it hits the same chunk - fetch it once instead of re-resolving the chunk from the
++        // position on every call. Also avoids force-loading a chunk just to validate a teleport
++        // target: if the target column isn't currently loaded, bail out and let the teleport fail,
++        // matching this method's existing failure path for any other invalid target.
++        net.minecraft.world.level.chunk.LevelChunk chunk = this.level().getChunkIfLoaded(mutableBlockPos);
++        if (chunk == null) {
++            return false;
++        }
++        while (mutableBlockPos.getY() > this.level().getMinY() && !chunk.getBlockState(mutableBlockPos).blocksMotion()) {
+             mutableBlockPos.move(Direction.DOWN);
+         }
+ 
+-        BlockState blockState = this.level().getBlockState(mutableBlockPos);
++        BlockState blockState = chunk.getBlockState(mutableBlockPos);
++        // SPaper end
+         boolean flag = blockState.blocksMotion();
+         boolean isWater = blockState.getFluidState().is(FluidTags.WATER);
+         if (flag && !isWater) {
