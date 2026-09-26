@@ -42,13 +42,13 @@ subprojects {
 
     extensions.configure<JavaPluginExtension> {
         toolchain {
-            languageVersion = JavaLanguageVersion.of(21) // SPaper - match 1.21.11-era Paper's own Java requirement
+            languageVersion = JavaLanguageVersion.of(25) // SPaper - 26.1-rebase: bumped from 21 so every subproject's toolchain supports release=25 above (spaper-server already had its own 25 override; this makes the root default consistent instead of relying on a per-project override)
         }
     }
 
     tasks.withType<JavaCompile> {
         options.encoding = Charsets.UTF_8.name()
-        options.release = 21 // SPaper - match 1.21.11-era Paper's own Java requirement
+        options.release = 25 // SPaper - 26.1-rebase: bumped from 21; 26.1.2's real Paper source uses unnamed-variable syntax (JEP 456, standardized in Java 22+) freely and ungated across many vanilla files, so Paper's own minimum Java requirement has clearly moved past 21 by this version. 25 matches spaper-server's own toolchain languageVersion override. TODO(26.1-rebase): re-verify this is the right value once Paper's real 26.1.2 build.gradle.kts documents its own requirement explicitly, rather than inferring it from a compile error.
         options.isFork = true
         options.compilerArgs.addAll(listOf("-Xlint:-deprecation", "-Xlint:-removal"))
     }
