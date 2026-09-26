@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 26 Sep 2026 10:16:39 -0400
+Subject: [PATCH] Skip negligible planar movement multiplication (Gale 0134)
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 50d41d48f12e1c35cd2b8502267fcdc48f1934ac..210bae080bee1796323fe06b44b0366f47c8aba9 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1247,8 +1247,20 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
+                     }
+                 }
+ 
+-                float blockSpeedFactor = this.getBlockSpeedFactor();
+-                this.setDeltaMovement(this.getDeltaMovement().multiply(blockSpeedFactor, 1.0, blockSpeedFactor));
++                // SPaper start - Gale - skip negligible planar movement multiplication
++                // Multiplying a near-zero x/z delta by any finite factor, or a non-negligible
++                // delta by a factor within 1e-6 of 1.0, is numerically indistinguishable from
++                // leaving deltaMovement untouched - both getBlockSpeedFactor() (a pure two-lookup
++                // block-state read, no side effects) and setDeltaMovement() (a plain field write)
++                // are safe to skip in those cases.
++                Vec3 oldDeltaMovement = this.getDeltaMovement();
++                if (oldDeltaMovement.x < -1e-6 || oldDeltaMovement.x > 1e-6 || oldDeltaMovement.z < -1e-6 || oldDeltaMovement.z > 1e-6) {
++                    float blockSpeedFactor = this.getBlockSpeedFactor();
++                    if (blockSpeedFactor < 1 - 1e-6 || blockSpeedFactor > 1 + 1e-6) {
++                        this.setDeltaMovement(oldDeltaMovement.multiply(blockSpeedFactor, 1.0, blockSpeedFactor));
++                    }
++                }
++                // SPaper end - Gale - skip negligible planar movement multiplication
+                 profilerFiller.pop();
+             }
+         }
