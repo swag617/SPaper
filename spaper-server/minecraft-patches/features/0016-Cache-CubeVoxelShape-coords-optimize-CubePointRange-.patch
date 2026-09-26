@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 26 Sep 2026 09:43:39 -0400
+Subject: [PATCH] Cache CubeVoxelShape coords, optimize CubePointRange,
+ coalesce raid boss bar updates
+
+
+diff --git a/net/minecraft/world/entity/raid/Raid.java b/net/minecraft/world/entity/raid/Raid.java
+index 8c6b8439bbfb8d9763767fda7985f26f14c05f3f..ff3a132b0884f7ee3c744f38a20c282feaa596c1 100644
+--- a/net/minecraft/world/entity/raid/Raid.java
++++ b/net/minecraft/world/entity/raid/Raid.java
+@@ -127,6 +127,7 @@ public class Raid {
+     private Raid.RaidStatus status;
+     private int celebrationTicks;
+     private Optional<BlockPos> waveSpawnPos = Optional.empty();
++    private boolean isBarDirty; // Gale - Lithium - update boss bar within tick
+ 
+     public Raid(BlockPos center, Difficulty difficulty) {
+         this.active = true;
+@@ -279,6 +280,12 @@ public class Raid {
+     }
+ 
+     public void tick(ServerLevel level) {
++        // Gale start - Lithium - update boss bar within tick
++        if (this.isBarDirty) {
++            this.updateBossbarInternal();
++            this.isBarDirty = false;
++        }
++        // Gale end - Lithium - update boss bar within tick
+         if (!this.isStopped()) {
+             if (this.status == Raid.RaidStatus.ONGOING) {
+                 boolean flag = this.active;
+@@ -608,9 +615,20 @@ public class Raid {
+         }
+     }
+ 
++    // Gale start - Lithium - update boss bar within tick
++    // Coalesces any number of updateBossbar() calls within the same tick (or between ticks, if
++    // called from outside Raid#tick) into a single deferred recompute+packet-send at the top of
++    // the next tick() call, instead of eagerly resending the boss bar progress on every call -
++    // updateBossbarInternal() is a pure function of current raid health state, so only the final
++    // value before the flush point matters. Worst-case visible delay is one tick (50ms).
+     public void updateBossbar() {
++        this.isBarDirty = true;
++    }
++
++    private void updateBossbarInternal() {
+         this.raidEvent.setProgress(Mth.clamp(this.getHealthOfLivingRaiders() / this.totalHealth, 0.0F, 1.0F));
+     }
++    // Gale end - Lithium - update boss bar within tick
+ 
+     public float getHealthOfLivingRaiders() {
+         float f = 0.0F;
+diff --git a/net/minecraft/world/phys/shapes/CubePointRange.java b/net/minecraft/world/phys/shapes/CubePointRange.java
+index 62aea61c5f240aa59b8489dd0bbb3d1b69b54b1c..a6e5daf09001d41b999ef1ca62e6fe526fbca786 100644
+--- a/net/minecraft/world/phys/shapes/CubePointRange.java
++++ b/net/minecraft/world/phys/shapes/CubePointRange.java
+@@ -3,23 +3,27 @@ package net.minecraft.world.phys.shapes;
+ import it.unimi.dsi.fastutil.doubles.AbstractDoubleList;
+ 
+ public class CubePointRange extends AbstractDoubleList {
+-    private final int parts;
++    // Gale start - Lithium - replace division by multiplication, replace parts by size in CubePointRange
++    private final double scale;
++    private final int size;
+ 
+     public CubePointRange(int parts) {
+         if (parts <= 0) {
+             throw new IllegalArgumentException("Need at least 1 part");
+         } else {
+-            this.parts = parts;
++            this.scale = 1.0D / parts;
++            this.size = parts + 1;
+         }
+     }
+ 
+     @Override
+     public double getDouble(int value) {
+-        return (double)value / this.parts;
++        return value * this.scale;
+     }
+ 
+     @Override
+     public int size() {
+-        return this.parts + 1;
++        return this.size;
+     }
++    // Gale end - Lithium - replace division by multiplication, replace parts by size in CubePointRange
+ }
+diff --git a/net/minecraft/world/phys/shapes/CubeVoxelShape.java b/net/minecraft/world/phys/shapes/CubeVoxelShape.java
+index e9b5069dcd572966b2f5aa220cef30e7a328fa2c..5feb5e83f4a5aa6bcdb2d943a90fb6f8dbbd22fe 100644
+--- a/net/minecraft/world/phys/shapes/CubeVoxelShape.java
++++ b/net/minecraft/world/phys/shapes/CubeVoxelShape.java
+@@ -5,6 +5,19 @@ import net.minecraft.core.Direction;
+ import net.minecraft.util.Mth;
+ 
+ public final class CubeVoxelShape extends VoxelShape {
++
++    // Gale start - Lithium - cache CubeVoxelShape shape array
++    // VoxelShapes are immutable/static after construction (see Paper's own
++    // "ONLY FOR INITIALISING IN CONSTRUCTOR: VOXELSHAPES ARE STATIC" note on
++    // CollisionVoxelShape#moonrise$initCache), so each axis's CubePointRange never
++    // changes once computed and is safe to cache per-instance, keyed by axis ordinal.
++    // NOTE: Gale's own upstream version of this patch has a real bug - its cache-fill loop
++    // builds every axis's cached entry from the size of the originally-*requested* axis
++    // instead of each loop entry's own axis, silently returning wrong-sized point ranges for
++    // every axis after the first one queried. Fixed below by using the loop variable's own axis.
++    private DoubleList[] coordsCache;
++    // Gale end - Lithium - cache CubeVoxelShape shape array
++
+     protected CubeVoxelShape(DiscreteVoxelShape shape) {
+         super(shape);
+         ((ca.spottedleaf.moonrise.patches.collisions.shape.CollisionVoxelShape)this).moonrise$initCache(); // Paper - optimise collisions
+@@ -12,7 +25,16 @@ public final class CubeVoxelShape extends VoxelShape {
+ 
+     @Override
+     public DoubleList getCoords(Direction.Axis axis) {
+-        return new CubePointRange(this.shape.getSize(axis));
++        // Gale start - Lithium - cache CubeVoxelShape shape array
++        if (this.coordsCache == null) {
++            DoubleList[] cache = new DoubleList[Direction.Axis.VALUES.length];
++            for (Direction.Axis cachedAxis : Direction.Axis.VALUES) {
++                cache[cachedAxis.ordinal()] = new CubePointRange(this.shape.getSize(cachedAxis));
++            }
++            this.coordsCache = cache;
++        }
++        return this.coordsCache[axis.ordinal()];
++        // Gale end - Lithium - cache CubeVoxelShape shape array
+     }
+ 
+     @Override
