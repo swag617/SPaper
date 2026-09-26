@@ -3,7 +3,7 @@ import org.gradle.api.tasks.testing.logging.TestLogEvent
 
 plugins {
     java // TODO java launcher tasks
-    id("io.papermc.paperweight.patcher") version "2.0.0-beta.19" // SPaper - matches the paperweight.core version 1.21.11-era Paper itself uses
+    id("io.papermc.paperweight.patcher") version "2.0.0-beta.20" // SPaper - bumped for MC 26.1.2 compat (was beta.19, pinned to 1.21.11-era Paper); compatible with the existing Gradle 9.4.1 wrapper, unlike beta.24+ which requires Gradle 9.7.1+
 }
 
 val paperMavenPublicUrl = "https://repo.papermc.io/repository/maven-public/"
