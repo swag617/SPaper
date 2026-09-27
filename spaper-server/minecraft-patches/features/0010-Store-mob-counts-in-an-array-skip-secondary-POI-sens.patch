@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Thu, 17 Sep 2026 21:40:39 -0400
+Subject: [PATCH] Store mob counts in an array; skip secondary POI sensor if
+ absent
+
+
+diff --git a/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java b/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
+index ec12508c112b1e7748a5d197b73a0d540bed10fc..23e01c1f5f8a5bc3e173a4d51dc859bc7ceeffe7 100644
+--- a/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
+@@ -22,6 +22,12 @@ public class SecondaryPoiSensor extends Sensor<Villager> {
+ 
+     @Override
+     protected void doTick(final ServerLevel level, final Villager body) {
++        // SPaper start - Gale - Lithium - skip secondary POI sensor if absent
++        if (body.getVillagerData().profession().value().secondaryPoi().isEmpty()) {
++            body.getBrain().eraseMemory(MemoryModuleType.SECONDARY_JOB_SITE);
++            return;
++        }
++        // SPaper end - Gale - Lithium - skip secondary POI sensor if absent
+         ResourceKey<Level> dimensionType = level.dimension();
+         BlockPos center = body.blockPosition();
+         List<GlobalPos> jobSites = Lists.newArrayList();
+diff --git a/net/minecraft/world/level/LocalMobCapCalculator.java b/net/minecraft/world/level/LocalMobCapCalculator.java
+index 5b3808e6ff58d350fe3fd65fb56e8f209e1b2c93..cf7c35201b05a105e33191ad6c605e6ff9b0cca2 100644
+--- a/net/minecraft/world/level/LocalMobCapCalculator.java
++++ b/net/minecraft/world/level/LocalMobCapCalculator.java
+@@ -3,8 +3,6 @@ package net.minecraft.world.level;
+ import com.google.common.collect.Maps;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import net.minecraft.server.level.ChunkMap;
+@@ -42,14 +40,14 @@ public class LocalMobCapCalculator {
+     }
+ 
+     private static class MobCounts {
+-        private final Object2IntMap<MobCategory> counts = new Object2IntOpenHashMap<>(MobCategory.values().length);
++        private final int[] counts = new int[MobCategory.values().length]; // SPaper - Gale - VMP - store mob counts in an array
+ 
+         public void add(final MobCategory category) {
+-            this.counts.computeInt(category, (k, count) -> count == null ? 1 : count + 1);
++            this.counts[category.ordinal()]++; // SPaper - Gale - VMP - store mob counts in an array
+         }
+ 
+         public boolean canSpawn(final MobCategory category) {
+-            return this.counts.getOrDefault(category, 0) < category.getMaxInstancesPerChunk();
++            return this.counts[category.ordinal()] < category.getMaxInstancesPerChunk(); // SPaper - Gale - VMP - store mob counts in an array
+         }
+     }
+ }
