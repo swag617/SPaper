@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 16 Sep 2026 23:17:28 -0400
+Subject: [PATCH] Skip unnecessary mob spawning computations when no category
+ is due this tick
+
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 396ab3cdcf6f726ce7133395bb39594ef4b1c011..8540fedd66b4b4783650b417f34cf3e5a374c860 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -535,8 +535,13 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private void tickChunks(final ProfilerFiller profiler, final long timeDiff) {
+         profiler.push("naturalSpawnCount");
+         int chunkCount = this.distanceManager.getNaturalSpawnChunkCount();
++        // Gale start - MultiPaper - skip unnecessary mob spawning computations
++        boolean doMobSpawning = this.level.getGameRules().get(GameRules.SPAWN_MOBS) && !this.level.players().isEmpty(); // CraftBukkit // moved up
++        boolean hasNaturalSpawn = doMobSpawning && this.anySpawnCategoryIsSpawnedThisTick();
+         // Paper start - Optional per player mob spawns
+         NaturalSpawner.SpawnState spawnCookie;
++        if (hasNaturalSpawn) {
++        // Gale end - MultiPaper - skip unnecessary mob spawning computations
+         if ((this.spawnFriendlies || this.spawnEnemies) && this.level.paperConfig().entities.spawning.perPlayerMobSpawns) { // don't count mobs when animals and monsters are disabled
+             // re-set mob counts
+             for (ServerPlayer player : this.level.players()) {
+@@ -556,12 +561,16 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         } else {
+             spawnCookie = NaturalSpawner.createState(chunkCount, this.level.getAllEntities(), this::getFullChunk, !this.level.paperConfig().entities.spawning.perPlayerMobSpawns ? new LocalMobCapCalculator(this.chunkMap) : null, false);
+         }
++        // Gale start - MultiPaper - skip unnecessary mob spawning computations
++        } else {
++            spawnCookie = null;
++        }
++        // Gale end - MultiPaper - skip unnecessary mob spawning computations
+         // Paper end - Optional per player mob spawns
+         this.lastSpawnState = spawnCookie;
+-        boolean doMobSpawning = this.level.getGameRules().get(GameRules.SPAWN_MOBS) && !this.level.players().isEmpty(); // CraftBukkit
+         int tickSpeed = this.level.getGameRules().get(GameRules.RANDOM_TICK_SPEED);
+         List<MobCategory> spawningCategories;
+-        if (doMobSpawning && (this.spawnEnemies || this.spawnFriendlies)) { // Paper
++        if (hasNaturalSpawn && (this.spawnEnemies || this.spawnFriendlies)) { // Paper // Gale - MultiPaper - gate on hasNaturalSpawn (implies flag) instead of flag alone
+             // Paper start - PlayerNaturallySpawnCreaturesEvent
+             for (ServerPlayer player : this.level.players()) {
+                 int chunkRange = Math.min(level.spigotConfig.mobSpawnRange, player.getBukkitEntity().getViewDistance());
+@@ -605,6 +614,20 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         profiler.pop();
+     }
+ 
++    // Gale start - MultiPaper - skip unnecessary mob spawning computations
++    private boolean anySpawnCategoryIsSpawnedThisTick() {
++        long gameTime = this.level.getGameTime();
++
++        for (long ticksForSpawnCategory : this.level.ticksPerSpawnCategory.values()) {
++            if (ticksForSpawnCategory != 0L && gameTime % ticksForSpawnCategory == 0L) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++    // Gale end - MultiPaper - skip unnecessary mob spawning computations
++
+     private void tickSpawningChunk(
+         final LevelChunk chunk, final long timeDiff, final List<MobCategory> spawningCategories, final NaturalSpawner.SpawnState spawnCookie
+     ) {
