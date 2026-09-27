@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 26 Sep 2026 10:34:44 -0400
+Subject: [PATCH] Port 2 Gale fastutil collection swaps + 1 chunk-load skip
+
+- ClassInstanceMultiMap.byClass: HashMap -> Reference2ReferenceOpenHashMap
+  (Class has no equals/hashCode override, so identity-keyed map is
+  behavior-identical, just faster)
+- ServerHandshakePacketListenerImpl.throttleTracker: HashMap<InetAddress,Long>
+  -> Object2LongOpenHashMap<InetAddress> (avoids boxing on every get/put)
+- PhantomSpawner: skip a phantom spawn attempt instead of force-loading an
+  unloaded chunk to check the target block state
+
+Ported from Gale 0088/0089/0118 (originally based on Lithium/Dionysus/
+MultiPaper). 0085/0086/0087 (goal selector set, game rules map, attribute
+maps) were also surveyed this round but found already superseded by
+Paper's own native Moonrise/registry rewrites - nothing to port there.
+
+diff --git a/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java b/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
+index 4ae94fe8c32a77eb5e1b0eda659b44cd11d4ca9d..9a41b238c936913f4b2b9f4747bb3c77e7719299 100644
+--- a/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
+@@ -11,6 +11,7 @@ import net.minecraft.network.protocol.login.LoginProtocols;
+ import net.minecraft.network.protocol.status.ServerStatus;
+ import net.minecraft.network.protocol.status.StatusProtocols;
+ import net.minecraft.server.MinecraftServer;
++import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
+ 
+ public class ServerHandshakePacketListenerImpl implements ServerHandshakePacketListener {
+     private static final Component IGNORE_STATUS_REASON = Component.translatable("disconnect.ignoring_status_request");
+@@ -20,7 +21,8 @@ public class ServerHandshakePacketListenerImpl implements ServerHandshakePacketL
+     static final java.util.regex.Pattern PROP_PATTERN = java.util.regex.Pattern.compile("\\w{0,16}");
+     // Spigot end
+     // Paper start - Connection throttle
+-    private static final java.util.Map<java.net.InetAddress, Long> throttleTracker = new java.util.HashMap<>();
++    // SPaper - replace throttle tracker map with optimized collection (ported from Gale, based on Dionysus, MIT) - avoids boxing Long values on every get/put
++    private static final Object2LongOpenHashMap<java.net.InetAddress> throttleTracker = new Object2LongOpenHashMap<>();
+     private static int throttleCounter = 0;
+     // Paper end - Connection throttle
+     private static final boolean BYPASS_HOSTCHECK = Boolean.getBoolean("Paper.bypassHostCheck"); // Paper
+@@ -80,7 +82,7 @@ public class ServerHandshakePacketListenerImpl implements ServerHandshakePacketL
+                 java.net.InetAddress address = socketAddress.getAddress();
+ 
+                 synchronized (ServerHandshakePacketListenerImpl.throttleTracker) {
+-                    if (ServerHandshakePacketListenerImpl.throttleTracker.containsKey(address) && currentTime - ServerHandshakePacketListenerImpl.throttleTracker.get(address) < connectionThrottle) {
++                    if (ServerHandshakePacketListenerImpl.throttleTracker.containsKey(address) && currentTime - ServerHandshakePacketListenerImpl.throttleTracker.getLong(address) < connectionThrottle) {
+                         ServerHandshakePacketListenerImpl.throttleTracker.put(address, currentTime);
+                         Component chatmessage = io.papermc.paper.adventure.PaperAdventure.asVanilla(io.papermc.paper.configuration.GlobalConfiguration.get().messages.kick.connectionThrottle);
+                         this.connection.send(new ClientboundLoginDisconnectPacket(chatmessage));
+@@ -94,7 +96,7 @@ public class ServerHandshakePacketListenerImpl implements ServerHandshakePacketL
+                         ServerHandshakePacketListenerImpl.throttleCounter = 0;
+ 
+                         // Cleanup stale entries
+-                        ServerHandshakePacketListenerImpl.throttleTracker.values().removeIf(time -> time > connectionThrottle);
++                        ServerHandshakePacketListenerImpl.throttleTracker.object2LongEntrySet().removeIf(entry -> entry.getLongValue() > connectionThrottle);
+                     }
+                 }
+             }
+diff --git a/net/minecraft/util/ClassInstanceMultiMap.java b/net/minecraft/util/ClassInstanceMultiMap.java
+index 657a61defad8effbdb862ef8ca19725660236edb..3acc84783554d083ea73304eedc5fd407535c5b6 100644
+--- a/net/minecraft/util/ClassInstanceMultiMap.java
++++ b/net/minecraft/util/ClassInstanceMultiMap.java
+@@ -3,7 +3,7 @@ package net.minecraft.util;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.Iterators;
+ import com.google.common.collect.Lists;
+-import com.google.common.collect.Maps;
++import it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap;
+ import java.util.AbstractCollection;
+ import java.util.Collection;
+ import java.util.Collections;
+@@ -13,7 +13,11 @@ import java.util.Map;
+ import java.util.Map.Entry;
+ 
+ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+-    private final Map<Class<?>, List<T>> byClass = Maps.newHashMap();
++    // SPaper start - replace class map with optimized collection (ported from Gale, based on Lithium, LGPL-3.0)
++    // Class objects use identity equals/hashCode by default (no override), so a reference-equality
++    // map is behavior-identical to the plain HashMap this replaces, just faster.
++    private final Map<Class<?>, List<T>> byClass = new Reference2ReferenceOpenHashMap<>(2);
++    // SPaper end - replace class map with optimized collection
+     private final Class<T> baseClass;
+     private final List<T> allInstances = Lists.newArrayList();
+ 
+diff --git a/net/minecraft/world/level/levelgen/PhantomSpawner.java b/net/minecraft/world/level/levelgen/PhantomSpawner.java
+index dfec8a0dfac93d98a69f9d1516f0436feb7b0777..a402fa71be0299ed7f31c63585f5b6eca6bafde9 100644
+--- a/net/minecraft/world/level/levelgen/PhantomSpawner.java
++++ b/net/minecraft/world/level/levelgen/PhantomSpawner.java
+@@ -52,7 +52,10 @@ public class PhantomSpawner implements CustomSpawner {
+                                             BlockPos spawnPos = playerPos.above(20 + random.nextInt(15))
+                                                 .east(-10 + random.nextInt(21))
+                                                 .south(-10 + random.nextInt(21));
+-                                            BlockState blockState = level.getBlockState(spawnPos);
++                                            // SPaper start - don't load chunks to spawn phantoms (ported from Gale, based on MultiPaper)
++                                            BlockState blockState = level.getBlockStateIfLoaded(spawnPos);
++                                            if (blockState == null) continue;
++                                            // SPaper end - don't load chunks to spawn phantoms
+                                             FluidState fluidState = level.getFluidState(spawnPos);
+                                             if (NaturalSpawner.isValidEmptySpawnBlock(level, spawnPos, blockState, fluidState, EntityType.PHANTOM)) {
+                                                 SpawnGroupData groupData = null;
