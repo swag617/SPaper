@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 19:25:45 -0400
+Subject: [PATCH] Server health monitoring: hook health panel into server GUI
+
+Adds SPaperHealthSnapshot, a shared Bukkit-API-based snapshot of TPS,
+memory, entity/chunk/player counts used by both the /spaper health
+command (paper-tree) and a new GUI panel. World#getEntities() and
+#getChunkCount() are main-thread-only in Paper, so the snapshot is
+refreshed from MinecraftServer.tickServer() each poll interval rather
+than gathered on demand - the GUI panel's Swing timer and the command
+both just read the cached value.
+
+Also moves SPaperConfig.load() from DedicatedServer#initServer() into
+the constructor, since Main's showGui() call runs before initServer()
+and the GUI panel's visibility depends on a config value.
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 18c2c4e55a3453ae732e7545017a6a69a295b2b6..37c6289d809c364e09e996656effb324294de28c 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -82,6 +82,20 @@ public final class SPaperConfig {
+         }
+     }
+ 
++    // Server health monitoring (/spaper health command + server GUI panel)
++    public static boolean healthCommandEnabled;
++    public static boolean healthGuiPanelEnabled;
++    public static int healthPollIntervalMillis;
++
++    private static void serverHealthMonitoring() {
++        healthCommandEnabled = getBoolean("health.command-enabled", true);
++        healthGuiPanelEnabled = getBoolean("health.gui-panel-enabled", true);
++        // SPaper - shared by both consumers: drives the GUI panel's refresh Timer
++        // interval AND the SPaperHealthSnapshot cache TTL, so the command and the
++        // GUI panel can never show data of differing freshness relative to each other.
++        healthPollIntervalMillis = getInt("health.poll-interval-millis", 1000);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/com/swag617/spaper/monitoring/SPaperHealthSnapshot.java b/com/swag617/spaper/monitoring/SPaperHealthSnapshot.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c84d85f0c103c600a620b02c5757e537e544451
+--- /dev/null
++++ b/com/swag617/spaper/monitoring/SPaperHealthSnapshot.java
+@@ -0,0 +1,77 @@
++// SPaper start - server health monitoring
++package com.swag617.spaper.monitoring;
++
++import com.swag617.spaper.SPaperConfig;
++import java.util.List;
++import org.bukkit.Bukkit;
++import org.bukkit.World;
++
++/**
++ * Shared, cheap-to-query server health data - used by both the {@code /spaper
++ * health} command and {@link com.swag617.spaper.gui.SPaperHealthPanel} (the
++ * server GUI panel), so the two consumers never duplicate gathering logic and
++ * can't drift out of sync with each other. Deliberately built entirely from
++ * the Bukkit API (never NMS internals) so the exact same class works
++ * unmodified whether called from paper-tree command/GUI code or referenced
++ * from this minecraft-tree file - {@code spaper-api} is already on the
++ * classpath for both.
++ *
++ * <p>{@code World#getEntities()}/{@code #getChunkCount()} may only be called
++ * from the main server thread (Paper's {@code AsyncCatcher} throws otherwise),
++ * but the GUI panel needs to read this data from Swing's Event Dispatch
++ * Thread. So {@link #capture()} never gathers on the calling thread - it just
++ * returns the last value produced by {@link #tickIfDue(int)}, which the main
++ * tick loop calls every {@link SPaperConfig#healthPollIntervalMillis}.
++ */
++public record SPaperHealthSnapshot(
++        double[] tps,
++        double averageTickTimeMs,
++        long usedMemoryBytes,
++        long freeMemoryBytes,
++        long maxMemoryBytes,
++        int totalEntities,
++        int totalLoadedChunks,
++        int totalPlayers,
++        int worldCount
++) {
++
++    private static final SPaperHealthSnapshot EMPTY = new SPaperHealthSnapshot(new double[]{0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0);
++    private static volatile SPaperHealthSnapshot cached = EMPTY;
++
++    public static SPaperHealthSnapshot capture() {
++        return cached;
++    }
++
++    /** Called from {@code MinecraftServer.tickServer(BooleanSupplier)} on the main thread. */
++    public static void tickIfDue(int tickCount) {
++        final int intervalTicks = Math.max(1, SPaperConfig.healthPollIntervalMillis / 50);
++        if (tickCount % intervalTicks == 0) {
++            cached = gather();
++        }
++    }
++
++    private static SPaperHealthSnapshot gather() {
++        final Runtime jvm = Runtime.getRuntime();
++        int entities = 0;
++        int chunks = 0;
++        int players = 0;
++        final List<World> worlds = Bukkit.getWorlds();
++        for (final World world : worlds) {
++            entities += world.getEntities().size();
++            chunks += world.getChunkCount();
++            players += world.getPlayerCount();
++        }
++        return new SPaperHealthSnapshot(
++                Bukkit.getTPS(),
++                Bukkit.getServer().getAverageTickTime(),
++                jvm.totalMemory() - jvm.freeMemory(),
++                jvm.freeMemory(),
++                jvm.maxMemory(),
++                entities,
++                chunks,
++                players,
++                worlds.size()
++        );
++    }
++}
++// SPaper end - server health monitoring
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index cc35c6271c98615a486422d0490145227626bd85..23d0ee8168335ba76b45349a09a5f1517f8a91af 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1641,6 +1641,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.server.spark.tickStart(); // Paper - spark
+         new com.destroystokyo.paper.event.server.ServerTickStartEvent(this.tickCount+1).callEvent(); // Paper - Server Tick Events
+         this.tickCount++;
++        com.swag617.spaper.monitoring.SPaperHealthSnapshot.tickIfDue(this.tickCount); // SPaper - refresh health snapshot on the main thread
+         this.tickRateManager.tick();
+         this.tickChildren(haveTime);
+         if (nano - this.lastServerStatus >= STATUS_EXPIRE_TIME_NANOS) {
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index 6a3637e5e70544f1f85ccd1989cc092b99a5d237..046fbbbb77606e91cd028ac53292ed82a98e277f 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -131,6 +131,8 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         } else {
+             this.codeOfConductTexts = Map.of();
+         }
++        // SPaper - load spaper.yml here (not in initServer()) so config values are ready before Main's showGui() call, which runs before initServer()
++        com.swag617.spaper.SPaperConfig.load();
+     }
+ 
+     private static Map<String, String> readCodeOfConducts() {
+@@ -277,7 +279,6 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         this.paperConfigurations.initializeGlobalConfiguration(this.registryAccess());
+         this.paperConfigurations.initializeWorldDefaultsConfiguration(this.registryAccess());
+         // Paper end - initialize global and world-defaults configuration
+-        com.swag617.spaper.SPaperConfig.load(); // SPaper - load spaper.yml
+         this.server.spark.enableEarlyIfRequested(); // Paper - spark
+         // Paper start - fix converting txt to json file; convert old users earlier after PlayerList creation but before file load/save
+         if (this.convertOldUsers()) {
+@@ -288,6 +289,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         org.spigotmc.WatchdogThread.doStart(org.spigotmc.SpigotConfig.timeoutTime, org.spigotmc.SpigotConfig.restartOnCrash); // Paper - start watchdog thread
+         consoleThread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+         io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
++        com.swag617.spaper.command.SPaperCommands.register(this); // SPaper - setup /spaper command
+         this.server.spark.registerCommandBeforePlugins(this.server); // Paper - spark
+         com.destroystokyo.paper.Metrics.PaperMetrics.startMetrics(); // Paper - start metrics
+         com.destroystokyo.paper.VersionHistoryManager.INSTANCE.getClass(); // Paper - load version history now
+diff --git a/net/minecraft/server/gui/MinecraftServerGui.java b/net/minecraft/server/gui/MinecraftServerGui.java
+index b810cb0a9dd8713aed70cc9fdeea1bc249c8e0dc..46fec8c8a8376516e8615b1604c38aabe2042fe2 100644
+--- a/net/minecraft/server/gui/MinecraftServerGui.java
++++ b/net/minecraft/server/gui/MinecraftServerGui.java
+@@ -94,13 +94,22 @@ public class MinecraftServerGui extends JComponent {
+     }
+ 
+     private JComponent buildInfoPanel() {
+-        JPanel panel = new JPanel(new BorderLayout());
+-        com.destroystokyo.paper.gui.GuiStatsComponent comp = new com.destroystokyo.paper.gui.GuiStatsComponent(this.server); // Paper - Make GUI graph fancier
+-        this.finalizers.add(comp::close);
+-        panel.add(comp, "North");
+-        panel.add(this.buildPlayerPanel(), "Center");
+-        panel.setBorder(new TitledBorder(new EtchedBorder(), "Stats"));
+-        return panel;
++        JPanel jPanel = new JPanel(new BorderLayout());
++        com.destroystokyo.paper.gui.GuiStatsComponent statsComponent = new com.destroystokyo.paper.gui.GuiStatsComponent(this.server); // Paper - Make GUI graph fancier
++        this.finalizers.add(statsComponent::close);
++        jPanel.add(statsComponent, "North");
++        jPanel.add(this.buildPlayerPanel(), "Center");
++        // SPaper start - server health panel
++        if (com.swag617.spaper.SPaperConfig.healthGuiPanelEnabled) {
++            com.swag617.spaper.gui.SPaperHealthPanel healthPanel = new com.swag617.spaper.gui.SPaperHealthPanel(com.swag617.spaper.SPaperConfig.healthPollIntervalMillis);
++            this.finalizers.add(healthPanel::close);
++            javax.swing.JScrollPane healthScrollPane = new javax.swing.JScrollPane(healthPanel);
++            healthScrollPane.setBorder(new TitledBorder(new EtchedBorder(), "Server Health"));
++            jPanel.add(healthScrollPane, "South");
++        }
++        // SPaper end - server health panel
++        jPanel.setBorder(new TitledBorder(new EtchedBorder(), "Stats"));
++        return jPanel;
+     }
+ 
+     private JComponent buildPlayerPanel() {
