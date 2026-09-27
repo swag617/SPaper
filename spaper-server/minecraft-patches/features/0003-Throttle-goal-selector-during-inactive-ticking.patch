@@ -53,10 +53,10 @@ index 37c6289d809c364e09e996656effb324294de28c..bfbef5e76a7f89f5ec09d42896c98ea0
      public static boolean healthCommandEnabled;
      public static boolean healthGuiPanelEnabled;
 diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
-index 19302568932ad8a6992c279b78a37cce78801fc7..bb8aca8bd6f93fa7011a549cc9a4bd446a58b197 100644
+index 4a8276f7830b1146c490308fa6a36ff403673405..7f5a30ae9b7ddec7e44f52ba2019bf6b376ea69b 100644
 --- a/net/minecraft/world/entity/Mob.java
 +++ b/net/minecraft/world/entity/Mob.java
-@@ -217,13 +217,23 @@ public abstract class Mob extends LivingEntity implements EquipmentUser, Leashab
+@@ -215,14 +215,24 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
          return this.lookControl;
      }
  
@@ -66,6 +66,7 @@ index 19302568932ad8a6992c279b78a37cce78801fc7..bb8aca8bd6f93fa7011a549cc9a4bd44
      @Override
      public void inactiveTick() {
          super.inactiveTick();
+         if (!this.aware) return; // Paper - Do not tick AI for inactive unaware mobs
 -        if (this.goalSelector.inactiveTick(this.activatedPriority, true)) { // SPaper - DAB (ported from Pufferfish)
 +        // SPaper start - throttle goal selector during inactive ticking (ported from Pufferfish)
 +        // Only every Nth inactive tick actually re-evaluates the goal selector; the rest are

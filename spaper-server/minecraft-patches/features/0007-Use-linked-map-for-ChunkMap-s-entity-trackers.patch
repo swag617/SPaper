@@ -5,13 +5,13 @@ Subject: [PATCH] Use linked map for ChunkMap's entity trackers
 
 
 diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
-index ab8893163ac85971a470e4a4d6fa76bd174e2bae..8c08d18e9849bd9b0ac624bfc29a6ffb84346631 100644
+index 7e9361407042ddaabe3f66ee8957ae84b6ef2317..43f27baa9af51e6f04bf952c1b14eb9d2ab320ee 100644
 --- a/net/minecraft/server/level/ChunkMap.java
 +++ b/net/minecraft/server/level/ChunkMap.java
-@@ -8,8 +8,8 @@ import com.google.common.collect.ImmutableList.Builder;
+@@ -7,8 +7,8 @@ import com.google.common.collect.Sets;
+ import com.google.common.collect.ImmutableList.Builder;
  import com.mojang.datafixers.DataFixer;
  import com.mojang.logging.LogUtils;
- import com.mojang.serialization.MapCodec;
 +import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap; // SPaper - Gale - use linked map for entity trackers
  import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 -import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -19,7 +19,7 @@ index ab8893163ac85971a470e4a4d6fa76bd174e2bae..8c08d18e9849bd9b0ac624bfc29a6ffb
  import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
  import it.unimi.dsi.fastutil.longs.Long2LongMap;
 @@ -139,7 +139,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
-     public final ChunkMap.DistanceManager distanceManager;
+     private final ChunkMap.DistanceManager distanceManager;
      private final String storageName;
      private final PlayerMap playerMap = new PlayerMap();
 -    public final Int2ObjectMap<ChunkMap.TrackedEntity> entityMap = new Int2ObjectOpenHashMap<>();

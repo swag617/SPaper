@@ -17,7 +17,7 @@ maps) were also surveyed this round but found already superseded by
 Paper's own native Moonrise/registry rewrites - nothing to port there.
 
 diff --git a/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java b/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
-index c180ee8e811bebdcbe542ddd1cb059c1a0ae2335..8f202aa9d6d3fe66bb134c62b9e35ade31a736b8 100644
+index 649f9646abb1bd84f1f22409aee09d2a4d27e581..eba92ffe29a14a3004289e756f865376d4c03c82 100644
 --- a/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerHandshakePacketListenerImpl.java
 @@ -11,6 +11,7 @@ import net.minecraft.network.protocol.login.LoginProtocols;
@@ -51,13 +51,13 @@ index c180ee8e811bebdcbe542ddd1cb059c1a0ae2335..8f202aa9d6d3fe66bb134c62b9e35ade
                          ServerHandshakePacketListenerImpl.throttleCounter = 0;
  
                          // Cleanup stale entries
--                        ServerHandshakePacketListenerImpl.throttleTracker.values().removeIf(time -> time > connectionThrottle);
-+                        ServerHandshakePacketListenerImpl.throttleTracker.object2LongEntrySet().removeIf(entry -> entry.getLongValue() > connectionThrottle);
+-                        ServerHandshakePacketListenerImpl.throttleTracker.values().removeIf(time -> currentTime - time > connectionThrottle);
++                        ServerHandshakePacketListenerImpl.throttleTracker.object2LongEntrySet().removeIf(entry -> currentTime - entry.getLongValue() > connectionThrottle);
                      }
                  }
              }
 diff --git a/net/minecraft/util/ClassInstanceMultiMap.java b/net/minecraft/util/ClassInstanceMultiMap.java
-index cd5fb2bfe36ca682fb0c3fb5b318987a1021c760..5284d47de268629c31649268a7543c21530327bc 100644
+index 657a61defad8effbdb862ef8ca19725660236edb..3acc84783554d083ea73304eedc5fd407535c5b6 100644
 --- a/net/minecraft/util/ClassInstanceMultiMap.java
 +++ b/net/minecraft/util/ClassInstanceMultiMap.java
 @@ -3,7 +3,7 @@ package net.minecraft.util;
@@ -83,18 +83,18 @@ index cd5fb2bfe36ca682fb0c3fb5b318987a1021c760..5284d47de268629c31649268a7543c21
      private final List<T> allInstances = Lists.newArrayList();
  
 diff --git a/net/minecraft/world/level/levelgen/PhantomSpawner.java b/net/minecraft/world/level/levelgen/PhantomSpawner.java
-index 135e8cc1b423d5a2a96ede693a306534ea45686b..fe9e8fbcfb458b7e163b15af765c5d4f8a41b2f4 100644
+index 9900096652c6a3c114b31fb6813a791ba5021db4..1ba89d2bc1730207b718226f92d548214cc3e601 100644
 --- a/net/minecraft/world/level/levelgen/PhantomSpawner.java
 +++ b/net/minecraft/world/level/levelgen/PhantomSpawner.java
 @@ -52,7 +52,10 @@ public class PhantomSpawner implements CustomSpawner {
-                                             BlockPos blockPos1 = blockPos.above(20 + randomSource.nextInt(15))
-                                                 .east(-10 + randomSource.nextInt(21))
-                                                 .south(-10 + randomSource.nextInt(21));
--                                            BlockState blockState = level.getBlockState(blockPos1);
+                                             BlockPos spawnPos = playerPos.above(20 + random.nextInt(15))
+                                                 .east(-10 + random.nextInt(21))
+                                                 .south(-10 + random.nextInt(21));
+-                                            BlockState blockState = level.getBlockState(spawnPos);
 +                                            // SPaper start - don't load chunks to spawn phantoms (ported from Gale, based on MultiPaper)
-+                                            BlockState blockState = level.getBlockStateIfLoaded(blockPos1);
++                                            BlockState blockState = level.getBlockStateIfLoaded(spawnPos);
 +                                            if (blockState == null) continue;
 +                                            // SPaper end - don't load chunks to spawn phantoms
-                                             FluidState fluidState = level.getFluidState(blockPos1);
-                                             if (NaturalSpawner.isValidEmptySpawnBlock(level, blockPos1, blockState, fluidState, EntityType.PHANTOM)) {
-                                                 SpawnGroupData spawnGroupData = null;
+                                             FluidState fluidState = level.getFluidState(spawnPos);
+                                             if (NaturalSpawner.isValidEmptySpawnBlock(level, spawnPos, blockState, fluidState, EntityTypes.PHANTOM)) {
+                                                 SpawnGroupData groupData = null;

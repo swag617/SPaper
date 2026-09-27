@@ -5,10 +5,10 @@ Subject: [PATCH] Skip negligible planar movement multiplication (Gale 0134)
 
 
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index 50d41d48f12e1c35cd2b8502267fcdc48f1934ac..210bae080bee1796323fe06b44b0366f47c8aba9 100644
+index fc45c863457ac0909312880e569ec99ad99cade5..250b237574517f1d1ea5b0998d0923e051260625 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
-@@ -1247,8 +1247,20 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
+@@ -1265,8 +1265,20 @@ public abstract class Entity
                      }
                  }
  
@@ -28,6 +28,6 @@ index 50d41d48f12e1c35cd2b8502267fcdc48f1934ac..210bae080bee1796323fe06b44b0366f
 +                    }
 +                }
 +                // SPaper end - Gale - skip negligible planar movement multiplication
-                 profilerFiller.pop();
+                 profiler.pop();
              }
          }

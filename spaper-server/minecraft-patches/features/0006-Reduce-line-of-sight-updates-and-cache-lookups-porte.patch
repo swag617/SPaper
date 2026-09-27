@@ -31,10 +31,10 @@ index bfbef5e76a7f89f5ec09d42896c98ea0d63e0594..b398c212244cd26f3d6fe0d557138d9b
      public static boolean healthCommandEnabled;
      public static boolean healthGuiPanelEnabled;
 diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
-index 9b7ef5cf083328547ff838ba78223a1de04d1cb1..f39f2d4f3499227acb1a35c049d737d27e733393 100644
+index 79c90367743dd1dc460b1a00a65e26407c0e724d..73c3949f5faa933862608d8eb3a861dc389a3c24 100644
 --- a/net/minecraft/world/entity/ai/sensing/Sensing.java
 +++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
-@@ -1,50 +1,95 @@
+@@ -1,52 +1,95 @@
  package net.minecraft.world.entity.ai.sensing;
  
 -import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -82,7 +82,7 @@ index 9b7ef5cf083328547ff838ba78223a1de04d1cb1..f39f2d4f3499227acb1a35c049d737d2
 +    private int nextToExpireIndex = 1;
 +    // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
  
-     public Sensing(Mob mob) {
+     public Sensing(final Mob mob) {
          this.mob = mob;
 +        // SPaper start - reduce line of sight updates and cache lookups (ported from Gale/Petal)
 +        int updateLineOfSightInterval = SPaperConfig.reduceLineOfSightUpdatesInterval;
@@ -119,32 +119,43 @@ index 9b7ef5cf083328547ff838ba78223a1de04d1cb1..f39f2d4f3499227acb1a35c049d737d2
 +        // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
      }
  
-     public boolean hasLineOfSight(Entity entity) {
-         int id = entity.getId();
--        if (this.seen.contains(id)) {
+-    public boolean hasLineOfSight(final Entity target) {
+-        int targetId = target.getId();
+-        if (this.seen.contains(targetId)) {
++    public boolean hasLineOfSight(Entity entity) {
++        int id = entity.getId();
 +        // SPaper start - reduce line of sight updates and cache lookups (ported from Gale/Petal)
 +        int cached = this.seen.get(id);
 +        if (cached == SEEN) {
              return true;
--        } else if (this.unseen.contains(id)) {
+-        }
+-
+-        if (this.unseen.contains(targetId)) {
 +        } else if (cached == UNSEEN) {
              return false;
+-        }
+-
+-        ProfilerFiller profiler = Profiler.get();
+-        profiler.push("hasLineOfSight");
+-        boolean hasLineOfSight = this.mob.hasLineOfSight(target);
+-        profiler.pop();
+-        if (hasLineOfSight) {
+-            this.seen.add(targetId);
          } else {
-             ProfilerFiller profilerFiller = Profiler.get();
-             profilerFiller.push("hasLineOfSight");
-             boolean hasLineOfSight = this.mob.hasLineOfSight(entity);
-             profilerFiller.pop();
--            if (hasLineOfSight) {
--                this.seen.add(id);
--            } else {
--                this.unseen.add(id);
+-            this.unseen.add(targetId);
+-        }
++            ProfilerFiller profilerFiller = Profiler.get();
++            profilerFiller.push("hasLineOfSight");
++            boolean hasLineOfSight = this.mob.hasLineOfSight(entity);
++            profilerFiller.pop();
 +            this.seen.put(id, hasLineOfSight ? SEEN : UNSEEN);
 +            if (this.expiring != null) {
 +                this.expiring[this.currentCacheAddIndex].add(id);
-             }
++            }
  
-             return hasLineOfSight;
-         }
+-        return hasLineOfSight;
++            return hasLineOfSight;
++        }
 +        // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
      }
  }

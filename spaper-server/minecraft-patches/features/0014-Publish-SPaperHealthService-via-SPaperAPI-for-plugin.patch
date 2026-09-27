@@ -118,11 +118,11 @@ index 0000000000000000000000000000000000000000..61414593d5d387d99201f212d7802089
 +}
 +// SPaper end - publish SPaperHealthService for plugin consumption
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
-index 39a274db68211fc7570b56070ab3087255f0eef2..c57ed81fd4ea466ddda7e2c6ffe24b0ca8e33c6e 100644
+index 6fb8e492a2b7d7e92eee9bf5926dde77351118c3..b16cb4f8efdad4878f225c5872e54db9f9fc0352 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
 +++ b/net/minecraft/server/dedicated/DedicatedServer.java
-@@ -274,6 +274,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
-         thread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+@@ -251,6 +251,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         consoleThread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
          io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
          com.swag617.spaper.command.SPaperCommands.register(this); // SPaper - setup /spaper command
 +        com.swag617.spaper.api.SPaperAPI.registerHealthService(new com.swag617.spaper.monitoring.SPaperHealthServiceImpl()); // SPaper - publish SPaperHealthService for plugins

@@ -3,7 +3,7 @@ import org.gradle.api.tasks.testing.logging.TestLogEvent
 
 plugins {
     java // TODO java launcher tasks
-    id("io.papermc.paperweight.patcher") version "2.0.0-beta.19" // SPaper - matches the paperweight.core version 1.21.11-era Paper itself uses
+    id("io.papermc.paperweight.patcher") version "2.0.0-beta.20" // SPaper - beta.19 doesn't provide task accessors 26.x-era Paper's build script calls; beta.20 confirmed working for 26.1.2, still compatible with this project's Gradle 9.4.1 wrapper (beta.24 needs Gradle 9.7.1+)
 }
 
 val paperMavenPublicUrl = "https://repo.papermc.io/repository/maven-public/"
@@ -42,13 +42,13 @@ subprojects {
 
     extensions.configure<JavaPluginExtension> {
         toolchain {
-            languageVersion = JavaLanguageVersion.of(21) // SPaper - match 1.21.11-era Paper's own Java requirement
+            languageVersion = JavaLanguageVersion.of(25) // SPaper - 26.x-era Paper source uses unnamed-variable syntax (JEP 456, Java 22+); 25 confirmed working for 26.1.2
         }
     }
 
     tasks.withType<JavaCompile> {
         options.encoding = Charsets.UTF_8.name()
-        options.release = 21 // SPaper - match 1.21.11-era Paper's own Java requirement
+        options.release = 25 // SPaper - 26.x-era Paper source uses unnamed-variable syntax (JEP 456, Java 22+); 25 confirmed working for 26.1.2
         options.isFork = true
         options.compilerArgs.addAll(listOf("-Xlint:-deprecation", "-Xlint:-removal"))
     }

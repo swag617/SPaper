@@ -6,21 +6,21 @@ Subject: [PATCH] Cache CubeVoxelShape coords, optimize CubePointRange,
 
 
 diff --git a/net/minecraft/world/entity/raid/Raid.java b/net/minecraft/world/entity/raid/Raid.java
-index 8c6b8439bbfb8d9763767fda7985f26f14c05f3f..ff3a132b0884f7ee3c744f38a20c282feaa596c1 100644
+index 16d789ffce1f645505f51a1e61944cd2bc0672c5..6ce0c000fe89abed41080d423f82ba8e5b44a4d5 100644
 --- a/net/minecraft/world/entity/raid/Raid.java
 +++ b/net/minecraft/world/entity/raid/Raid.java
-@@ -127,6 +127,7 @@ public class Raid {
+@@ -132,6 +132,7 @@ public class Raid {
      private Raid.RaidStatus status;
      private int celebrationTicks;
      private Optional<BlockPos> waveSpawnPos = Optional.empty();
 +    private boolean isBarDirty; // Gale - Lithium - update boss bar within tick
  
-     public Raid(BlockPos center, Difficulty difficulty) {
+     public Raid(final BlockPos center, final Difficulty difficulty) {
          this.active = true;
-@@ -279,6 +280,12 @@ public class Raid {
+@@ -284,6 +285,12 @@ public class Raid {
      }
  
-     public void tick(ServerLevel level) {
+     public void tick(final ServerLevel level) {
 +        // Gale start - Lithium - update boss bar within tick
 +        if (this.isBarDirty) {
 +            this.updateBossbarInternal();
@@ -29,8 +29,8 @@ index 8c6b8439bbfb8d9763767fda7985f26f14c05f3f..ff3a132b0884f7ee3c744f38a20c282f
 +        // Gale end - Lithium - update boss bar within tick
          if (!this.isStopped()) {
              if (this.status == Raid.RaidStatus.ONGOING) {
-                 boolean flag = this.active;
-@@ -608,9 +615,20 @@ public class Raid {
+                 boolean oldActive = this.active;
+@@ -615,9 +622,20 @@ public class Raid {
          }
      }
  
@@ -50,9 +50,9 @@ index 8c6b8439bbfb8d9763767fda7985f26f14c05f3f..ff3a132b0884f7ee3c744f38a20c282f
 +    // Gale end - Lithium - update boss bar within tick
  
      public float getHealthOfLivingRaiders() {
-         float f = 0.0F;
+         float health = 0.0F;
 diff --git a/net/minecraft/world/phys/shapes/CubePointRange.java b/net/minecraft/world/phys/shapes/CubePointRange.java
-index 62aea61c5f240aa59b8489dd0bbb3d1b69b54b1c..a6e5daf09001d41b999ef1ca62e6fe526fbca786 100644
+index 72bb3bb29f2a1b06371589ed9bfea85de8046d50..07a0311d942317237aed92442f1a5dc3aa70373d 100644
 --- a/net/minecraft/world/phys/shapes/CubePointRange.java
 +++ b/net/minecraft/world/phys/shapes/CubePointRange.java
 @@ -3,23 +3,27 @@ package net.minecraft.world.phys.shapes;
@@ -64,20 +64,21 @@ index 62aea61c5f240aa59b8489dd0bbb3d1b69b54b1c..a6e5daf09001d41b999ef1ca62e6fe52
 +    private final double scale;
 +    private final int size;
  
-     public CubePointRange(int parts) {
+     public CubePointRange(final int parts) {
          if (parts <= 0) {
              throw new IllegalArgumentException("Need at least 1 part");
-         } else {
--            this.parts = parts;
++        } else {
 +            this.scale = 1.0D / parts;
 +            this.size = parts + 1;
          }
+-
+-        this.parts = parts;
      }
  
      @Override
-     public double getDouble(int value) {
--        return (double)value / this.parts;
-+        return value * this.scale;
+     public double getDouble(final int index) {
+-        return (double)index / this.parts;
++        return index * this.scale;
      }
  
      @Override
@@ -88,7 +89,7 @@ index 62aea61c5f240aa59b8489dd0bbb3d1b69b54b1c..a6e5daf09001d41b999ef1ca62e6fe52
 +    // Gale end - Lithium - replace division by multiplication, replace parts by size in CubePointRange
  }
 diff --git a/net/minecraft/world/phys/shapes/CubeVoxelShape.java b/net/minecraft/world/phys/shapes/CubeVoxelShape.java
-index e9b5069dcd572966b2f5aa220cef30e7a328fa2c..5feb5e83f4a5aa6bcdb2d943a90fb6f8dbbd22fe 100644
+index da356bdbd621c93310d79399c212c12b1e2c2fbc..ba84f687fb3463ac462e70391eb7ca431769c9aa 100644
 --- a/net/minecraft/world/phys/shapes/CubeVoxelShape.java
 +++ b/net/minecraft/world/phys/shapes/CubeVoxelShape.java
 @@ -5,6 +5,19 @@ import net.minecraft.core.Direction;
@@ -108,13 +109,13 @@ index e9b5069dcd572966b2f5aa220cef30e7a328fa2c..5feb5e83f4a5aa6bcdb2d943a90fb6f8
 +    private DoubleList[] coordsCache;
 +    // Gale end - Lithium - cache CubeVoxelShape shape array
 +
-     protected CubeVoxelShape(DiscreteVoxelShape shape) {
+     public CubeVoxelShape(final DiscreteVoxelShape shape) {
          super(shape);
          ((ca.spottedleaf.moonrise.patches.collisions.shape.CollisionVoxelShape)this).moonrise$initCache(); // Paper - optimise collisions
 @@ -12,7 +25,16 @@ public final class CubeVoxelShape extends VoxelShape {
  
      @Override
-     public DoubleList getCoords(Direction.Axis axis) {
+     public DoubleList getCoords(final Direction.Axis axis) {
 -        return new CubePointRange(this.shape.getSize(axis));
 +        // Gale start - Lithium - cache CubeVoxelShape shape array
 +        if (this.coordsCache == null) {

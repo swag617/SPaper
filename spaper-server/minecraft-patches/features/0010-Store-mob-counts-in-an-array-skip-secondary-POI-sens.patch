@@ -6,24 +6,24 @@ Subject: [PATCH] Store mob counts in an array; skip secondary POI sensor if
 
 
 diff --git a/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java b/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
-index 39a9e9a6f6dfddbf47a7f96150ef832efe61f89e..4adfdbe8eac71b3ecf4145ca672cad5f45ebb5f0 100644
+index 7d3e843c2d3c5e15b7bea7302d6118419d3a4957..d3fa239a424d709e9048e1f757ba6eff5e266cde 100644
 --- a/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
 +++ b/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
 @@ -22,6 +22,12 @@ public class SecondaryPoiSensor extends Sensor<Villager> {
  
      @Override
-     protected void doTick(ServerLevel level, Villager entity) {
+     protected void doTick(final ServerLevel level, final Villager body) {
 +        // SPaper start - Gale - Lithium - skip secondary POI sensor if absent
-+        if (entity.getVillagerData().profession().value().secondaryPoi().isEmpty()) {
-+            entity.getBrain().eraseMemory(MemoryModuleType.SECONDARY_JOB_SITE);
++        if (body.getVillagerData().profession().value().secondaryPoi().isEmpty()) {
++            body.getBrain().eraseMemory(MemoryModuleType.SECONDARY_JOB_SITE);
 +            return;
 +        }
 +        // SPaper end - Gale - Lithium - skip secondary POI sensor if absent
-         ResourceKey<Level> resourceKey = level.dimension();
-         BlockPos blockPos = entity.blockPosition();
-         List<GlobalPos> list = Lists.newArrayList();
+         ResourceKey<Level> dimensionType = level.dimension();
+         BlockPos center = body.blockPosition();
+         List<GlobalPos> jobSites = Lists.newArrayList();
 diff --git a/net/minecraft/world/level/LocalMobCapCalculator.java b/net/minecraft/world/level/LocalMobCapCalculator.java
-index 9641219c190261dea0db5f95f040a705ba0a3ff9..1e5f42ae9e0189cf58573182c876029dc21eddf9 100644
+index 5b3808e6ff58d350fe3fd65fb56e8f209e1b2c93..cf7c35201b05a105e33191ad6c605e6ff9b0cca2 100644
 --- a/net/minecraft/world/level/LocalMobCapCalculator.java
 +++ b/net/minecraft/world/level/LocalMobCapCalculator.java
 @@ -3,8 +3,6 @@ package net.minecraft.world.level;
@@ -38,16 +38,16 @@ index 9641219c190261dea0db5f95f040a705ba0a3ff9..1e5f42ae9e0189cf58573182c876029d
 @@ -42,14 +40,14 @@ public class LocalMobCapCalculator {
      }
  
-     static class MobCounts {
+     private static class MobCounts {
 -        private final Object2IntMap<MobCategory> counts = new Object2IntOpenHashMap<>(MobCategory.values().length);
 +        private final int[] counts = new int[MobCategory.values().length]; // SPaper - Gale - VMP - store mob counts in an array
  
-         public void add(MobCategory category) {
--            this.counts.computeInt(category, (key, value) -> value == null ? 1 : value + 1);
+         public void add(final MobCategory category) {
+-            this.counts.computeInt(category, (k, count) -> count == null ? 1 : count + 1);
 +            this.counts[category.ordinal()]++; // SPaper - Gale - VMP - store mob counts in an array
          }
  
-         public boolean canSpawn(MobCategory category) {
+         public boolean canSpawn(final MobCategory category) {
 -            return this.counts.getOrDefault(category, 0) < category.getMaxInstancesPerChunk();
 +            return this.counts[category.ordinal()] < category.getMaxInstancesPerChunk(); // SPaper - Gale - VMP - store mob counts in an array
          }

@@ -5,7 +5,7 @@ Subject: [PATCH] Initialize line of sight cache with low capacity
 
 
 diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
-index c569074403b1d8b443aaa98ba9cf9bbd0e98bd2d..9b7ef5cf083328547ff838ba78223a1de04d1cb1 100644
+index 0da4d7d500e4297457081b4c83862296c9b92e72..79c90367743dd1dc460b1a00a65e26407c0e724d 100644
 --- a/net/minecraft/world/entity/ai/sensing/Sensing.java
 +++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
 @@ -9,8 +9,14 @@ import net.minecraft.world.entity.Mob;
@@ -23,5 +23,5 @@ index c569074403b1d8b443aaa98ba9cf9bbd0e98bd2d..9b7ef5cf083328547ff838ba78223a1d
 +    private final IntSet unseen = new IntOpenHashSet(2);
 +    // SPaper end - initialize line of sight cache with low capacity (ported from Gale)
  
-     public Sensing(Mob mob) {
+     public Sensing(final Mob mob) {
          this.mob = mob;

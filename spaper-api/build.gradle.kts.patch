@@ -1,15 +1,53 @@
 --- a/paper-api/build.gradle.kts
 +++ b/paper-api/build.gradle.kts
-@@ -85,13 +_,13 @@
-     testImplementation("org.apache.commons:commons-lang3:3.17.0")
-     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
+@@ -1,11 +_,15 @@
+-import io.papermc.paperweight.checkstyle.JavadocTag
+ import paper.libs.com.google.gson.Gson
++// SPaper - dropped the JavadocTag import along with the paper-checkstyle plugin below (see note there)
+ 
+ plugins {
+     `java-library`
+     `maven-publish`
+     idea
+-    id("io.papermc.paperweight.paper-checkstyle")
++    // SPaper - id("io.papermc.paperweight.paper-checkstyle") removed: this plugin/module is new
++    // since 1.21.11 (didn't exist at this fork's original target), and SPaper's root
++    // build.gradle.kts deliberately doesn't wire up a :paper-checkstyle subproject (see its own
++    // "paper-checkstyle/.checkstyle upstream wiring removed" comment). Re-add both if SPaper ever
++    // wants real checkstyle enforcement.
+ }
+ 
+ java {
+@@ -13,14 +_,7 @@
+     withJavadocJar()
+ }
+ 
+-val projectCustomJavadocTags = setOf(
+-    JavadocTag("apiNote", "a", "API Note:"),
+-)
+-
+-paperCheckstyle {
+-    customJavadocTags = projectCustomJavadocTags
+-    directoriesToSkipFile = layout.projectDirectory.file(".checkstyle/ignored_directories.txt")
+-}
++// SPaper - projectCustomJavadocTags/paperCheckstyle{} block removed along with the plugin above
+ 
+ val annotationsVersion = "26.0.2"
+ val adventureVersion = "5.2.0"
+@@ -99,16 +_,15 @@
+     testImplementation("org.apache.commons:commons-lang3:3.20.0")
+     testImplementation("org.junit.jupiter:junit-jupiter:6.0.3")
      testImplementation("org.hamcrest:hamcrest:2.2")
--    testImplementation("org.mockito:mockito-core:5.14.1")
+-    testImplementation("org.mockito:mockito-core:5.22.0")
 +    testImplementation("org.mockito:mockito-core:5.22.0") // SPaper - bump for Java 25 (ByteBuddy) toolchain compatibility
      testImplementation("org.ow2.asm:asm-tree:9.9.1")
--    mockitoAgent("org.mockito:mockito-core:5.14.1") { isTransitive = false } // configure mockito agent that is needed in newer java versions
+-    mockitoAgent("org.mockito:mockito-core:5.22.0") { isTransitive = false } // configure mockito agent that is needed in newer java versions
 +    mockitoAgent("org.mockito:mockito-core:5.22.0") { isTransitive = false } // SPaper - bump for Java 25 (ByteBuddy) toolchain compatibility
-     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.0.3")
+ 
+-    // checkstyle
+-    checkstyle(project(":paper-checkstyle"))
++    // SPaper - checkstyle(project(":paper-checkstyle")) removed along with the plugin above
  }
  
 -val generatedDir: java.nio.file.Path = layout.projectDirectory.dir("src/generated/java").asFile.toPath()
@@ -17,7 +55,7 @@
  idea {
      module {
          generatedSourceDirs.add(generatedDir.toFile())
-@@ -101,6 +_,18 @@
+@@ -118,6 +_,18 @@
      main {
          java {
              srcDir(generatedDir)
@@ -36,7 +74,7 @@
          }
      }
  }
-@@ -162,7 +_,14 @@
+@@ -179,7 +_,14 @@
  
  val generateApiVersioningFile = tasks.register<GenerateApiVersioningFile>("generateApiVersioningFile") {
      outputFile.set(layout.buildDirectory.file("apiVersioning.json"))
@@ -52,7 +90,7 @@
      apiVersion.set(rootProject.providers.gradleProperty("apiVersion"))
  }
  
-@@ -182,8 +_,9 @@
+@@ -199,8 +_,9 @@
  val services = objects.newInstance<Services>()
  
  tasks.withType<Javadoc>().configureEach {
@@ -63,7 +101,16 @@
      options.use()
      options.isDocFilesSubDirs = true
      options.links(
-@@ -217,11 +_,11 @@
+@@ -215,7 +_,7 @@
+         "https://logging.apache.org/log4j/2.x/javadoc/log4j-api/",
+         "https://www.javadocs.dev/org.apache.maven.resolver/maven-resolver-api/1.7.3",
+     )
+-    options.tags(projectCustomJavadocTags.map { it.toOptionString() })
++    // SPaper - custom @apiNote javadoc tag removed along with the paper-checkstyle plugin above
+ 
+     inputs.files(javadocSourcepath).ignoreEmptyDirectories().withPropertyName(javadocSourcepath.name + "-configuration")
+     val javadocSourcepathElements = javadocSourcepath.elements
+@@ -227,11 +_,11 @@
      }
  
      // workaround for https://github.com/gradle/gradle/issues/4046

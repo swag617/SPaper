@@ -6,43 +6,43 @@ Subject: [PATCH] Port 2 Pufferfish patches: single-chunk enderman teleport
 
 
 diff --git a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
-index 7e70c7bee633c54497d1cd2854dd60f4fb5ff160..094d541f5550c0ca6ce00a6d42d2ebf26678e509 100644
+index c6e9b155c2341c13d569f28f54f0c1d2d7313676..80726808b0616026295a15a339624152fc49815d 100644
 --- a/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
 +++ b/net/minecraft/world/entity/ai/goal/MoveToBlockGoal.java
 @@ -119,6 +119,7 @@ public abstract class MoveToBlockGoal extends Goal {
-                 for (int i4 = 0; i4 <= i3; i4 = i4 > 0 ? -i4 : 1 - i4) {
-                     for (int i5 = i4 < i3 && i4 > -i3 ? i3 : 0; i5 <= i3; i5 = i5 > 0 ? -i5 : 1 - i5) {
-                         mutableBlockPos.setWithOffset(blockPos, i4, i2 - 1, i5);
-+                        if (!this.mob.level().hasChunkAt(mutableBlockPos)) continue; // SPaper - skip unloaded chunks during block search (ported from Pufferfish 0013, fixes upstream Paper#6045 - this search radius can legitimately reach into unloaded chunks, forcing them to load just to be evaluated as an invalid target)
-                         if (this.mob.isWithinHome(mutableBlockPos) && this.isValidTarget(this.mob.level(), mutableBlockPos)) {
-                             this.blockPos = mutableBlockPos;
-                             this.mob.movingTarget = mutableBlockPos == BlockPos.ZERO ? null : mutableBlockPos.immutable(); // Paper
+                 for (int x = 0; x <= r; x = x > 0 ? -x : 1 - x) {
+                     for (int z = x < r && x > -r ? r : 0; z <= r; z = z > 0 ? -z : 1 - z) {
+                         pos.setWithOffset(mobPos, x, y - 1, z);
++                        if (!this.mob.level().hasChunkAt(pos)) continue; // SPaper - skip unloaded chunks during block search (ported from Pufferfish 0013, fixes upstream Paper#6045 - this search radius can legitimately reach into unloaded chunks, forcing them to load just to be evaluated as an invalid target)
+                         if (this.mob.isWithinHome(pos) && this.isValidTarget(this.mob.level(), pos)) {
+                             this.blockPos = pos;
+                             this.mob.movingTarget = pos == BlockPos.ZERO ? null : pos.immutable(); // Paper
 diff --git a/net/minecraft/world/entity/monster/EnderMan.java b/net/minecraft/world/entity/monster/EnderMan.java
-index 6516cccada06a9a7d3d743929712970fe0a2b8c8..74a3e444a93855b40ea9f151c0551d528fa1b381 100644
+index 9b4ae8afda1f2202761cb49bc4f1181ce4eb55d5..e0212469313a135c555c13f3fd782df944ebeb86 100644
 --- a/net/minecraft/world/entity/monster/EnderMan.java
 +++ b/net/minecraft/world/entity/monster/EnderMan.java
-@@ -300,11 +300,22 @@ public class EnderMan extends Monster implements NeutralMob {
-     private boolean teleport(double x, double y, double z) {
-         BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos(x, y, z);
+@@ -298,11 +298,22 @@ public class EnderMan extends Monster implements NeutralMob {
+     private boolean teleport(final double x, final double y, final double z) {
+         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, y, z);
  
--        while (mutableBlockPos.getY() > this.level().getMinY() && !this.level().getBlockState(mutableBlockPos).blocksMotion()) {
+-        while (pos.getY() > this.level().getMinY() && !this.level().getBlockState(pos).blocksMotion()) {
 +        // SPaper start - single chunk lookup for teleport target scan (ported from Pufferfish 0010)
 +        // The Y-only descent loop below never leaves the starting X/Z column, so every getBlockState
 +        // call in it hits the same chunk - fetch it once instead of re-resolving the chunk from the
 +        // position on every call. Also avoids force-loading a chunk just to validate a teleport
 +        // target: if the target column isn't currently loaded, bail out and let the teleport fail,
 +        // matching this method's existing failure path for any other invalid target.
-+        net.minecraft.world.level.chunk.LevelChunk chunk = this.level().getChunkIfLoaded(mutableBlockPos);
++        net.minecraft.world.level.chunk.LevelChunk chunk = this.level().getChunkIfLoaded(pos);
 +        if (chunk == null) {
 +            return false;
 +        }
-+        while (mutableBlockPos.getY() > this.level().getMinY() && !chunk.getBlockState(mutableBlockPos).blocksMotion()) {
-             mutableBlockPos.move(Direction.DOWN);
++        while (pos.getY() > this.level().getMinY() && !chunk.getBlockState(pos).blocksMotion()) {
+             pos.move(Direction.DOWN);
          }
  
--        BlockState blockState = this.level().getBlockState(mutableBlockPos);
-+        BlockState blockState = chunk.getBlockState(mutableBlockPos);
+-        BlockState blockState = this.level().getBlockState(pos);
++        BlockState blockState = chunk.getBlockState(pos);
 +        // SPaper end
-         boolean flag = blockState.blocksMotion();
-         boolean isWater = blockState.getFluidState().is(FluidTags.WATER);
-         if (flag && !isWater) {
+         boolean couldStandOn = blockState.blocksMotion();
+         boolean isWet = blockState.getFluidState().is(FluidTags.WATER);
+         if (couldStandOn && !isWet) {

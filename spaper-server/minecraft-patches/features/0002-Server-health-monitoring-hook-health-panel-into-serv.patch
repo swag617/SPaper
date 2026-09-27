@@ -124,22 +124,22 @@ index 0000000000000000000000000000000000000000..7c84d85f0c103c600a620b02c5757e53
 +}
 +// SPaper end - server health monitoring
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index ca2caace6aab0dfcb0ab7a0fd28e66555c62fdc5..70b605dc9da56230bfec4538eb0326ecec6beb0b 100644
+index 879f53a64e3070aca5f6c58a0e200b62c3e51117..b9af266e69e80ca418edb59e0a78d9309cc3b8f6 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
-@@ -1607,6 +1607,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1616,6 +1616,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.server.spark.tickStart(); // Paper - spark
          new com.destroystokyo.paper.event.server.ServerTickStartEvent(this.tickCount+1).callEvent(); // Paper - Server Tick Events
          this.tickCount++;
 +        com.swag617.spaper.monitoring.SPaperHealthSnapshot.tickIfDue(this.tickCount); // SPaper - refresh health snapshot on the main thread
          this.tickRateManager.tick();
-         this.tickChildren(hasTimeLeft);
-         if (nanos - this.lastServerStatus >= STATUS_EXPIRE_TIME_NANOS) {
+         this.tickChildren(haveTime);
+         if (nano - this.lastServerStatus >= STATUS_EXPIRE_TIME_NANOS) {
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
-index dd689c6bcd3aa1d9d109c0a10ba9c081d2c99585..39a274db68211fc7570b56070ab3087255f0eef2 100644
+index 5c09a3782f772a7be7e4a68255b1dd8d851385f8..6fb8e492a2b7d7e92eee9bf5926dde77351118c3 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
 +++ b/net/minecraft/server/dedicated/DedicatedServer.java
-@@ -115,6 +115,8 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+@@ -127,6 +127,8 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
          } else {
              this.codeOfConductTexts = Map.of();
          }
@@ -148,7 +148,7 @@ index dd689c6bcd3aa1d9d109c0a10ba9c081d2c99585..39a274db68211fc7570b56070ab30872
      }
  
      private static Map<String, String> readCodeOfConducts() {
-@@ -261,7 +263,6 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+@@ -238,7 +240,6 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
          this.paperConfigurations.initializeGlobalConfiguration(this.registryAccess());
          this.paperConfigurations.initializeWorldDefaultsConfiguration(this.registryAccess());
          // Paper end - initialize global and world-defaults configuration
@@ -156,22 +156,34 @@ index dd689c6bcd3aa1d9d109c0a10ba9c081d2c99585..39a274db68211fc7570b56070ab30872
          this.server.spark.enableEarlyIfRequested(); // Paper - spark
          // Paper start - fix converting txt to json file; convert old users earlier after PlayerList creation but before file load/save
          if (this.convertOldUsers()) {
-@@ -272,6 +273,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+@@ -249,6 +250,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
          org.spigotmc.WatchdogThread.doStart(org.spigotmc.SpigotConfig.timeoutTime, org.spigotmc.SpigotConfig.restartOnCrash); // Paper - start watchdog thread
-         thread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+         consoleThread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
          io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
 +        com.swag617.spaper.command.SPaperCommands.register(this); // SPaper - setup /spaper command
          this.server.spark.registerCommandBeforePlugins(this.server); // Paper - spark
          com.destroystokyo.paper.Metrics.PaperMetrics.startMetrics(); // Paper - start metrics
          com.destroystokyo.paper.VersionHistoryManager.INSTANCE.getClass(); // Paper - load version history now
 diff --git a/net/minecraft/server/gui/MinecraftServerGui.java b/net/minecraft/server/gui/MinecraftServerGui.java
-index f262a7c5ae4e7d56f16f5c0f4f145a2e428abbe4..0aa6564af5cdc7288d7a3783102307ed3c3d9581 100644
+index 023cca49c6dd0f2961cf30f02c7cd74601f73f8b..fbf9a5cbcea41bebd93bb507c5416a20555481da 100644
 --- a/net/minecraft/server/gui/MinecraftServerGui.java
 +++ b/net/minecraft/server/gui/MinecraftServerGui.java
-@@ -99,6 +99,15 @@ public class MinecraftServerGui extends JComponent {
-         this.finalizers.add(statsComponent::close);
-         jPanel.add(statsComponent, "North");
-         jPanel.add(this.buildPlayerPanel(), "Center");
+@@ -96,13 +96,22 @@ public class MinecraftServerGui extends JComponent {
+     }
+ 
+     private JComponent buildInfoPanel() {
+-        JPanel panel = new JPanel(new BorderLayout());
+-        com.destroystokyo.paper.gui.GuiStatsComponent comp = new com.destroystokyo.paper.gui.GuiStatsComponent(this.server); // Paper - Make GUI graph fancier
+-        this.finalizers.add(comp::close);
+-        panel.add(comp, "North");
+-        panel.add(this.buildPlayerPanel(), "Center");
+-        panel.setBorder(new TitledBorder(new EtchedBorder(), "Stats"));
+-        return panel;
++        JPanel jPanel = new JPanel(new BorderLayout());
++        com.destroystokyo.paper.gui.GuiStatsComponent statsComponent = new com.destroystokyo.paper.gui.GuiStatsComponent(this.server); // Paper - Make GUI graph fancier
++        this.finalizers.add(statsComponent::close);
++        jPanel.add(statsComponent, "North");
++        jPanel.add(this.buildPlayerPanel(), "Center");
 +        // SPaper start - server health panel
 +        if (com.swag617.spaper.SPaperConfig.healthGuiPanelEnabled) {
 +            com.swag617.spaper.gui.SPaperHealthPanel healthPanel = new com.swag617.spaper.gui.SPaperHealthPanel(com.swag617.spaper.SPaperConfig.healthPollIntervalMillis);
@@ -181,6 +193,8 @@ index f262a7c5ae4e7d56f16f5c0f4f145a2e428abbe4..0aa6564af5cdc7288d7a3783102307ed
 +            jPanel.add(healthScrollPane, "South");
 +        }
 +        // SPaper end - server health panel
-         jPanel.setBorder(new TitledBorder(new EtchedBorder(), "Stats"));
-         return jPanel;
++        jPanel.setBorder(new TitledBorder(new EtchedBorder(), "Stats"));
++        return jPanel;
      }
+ 
+     private JComponent buildPlayerPanel() {
