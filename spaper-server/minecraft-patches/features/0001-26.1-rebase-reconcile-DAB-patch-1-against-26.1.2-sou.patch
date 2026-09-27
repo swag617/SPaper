@@ -1,38 +1,25 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Luke <75346929+swag617@users.noreply.github.com>
-Date: Sun, 13 Sep 2026 17:31:59 -0400
-Subject: [PATCH] Dynamic Activation of Brain
+Date: Sat, 26 Sep 2026 19:48:34 -0400
+Subject: [PATCH] 26.1 rebase: reconcile DAB (patch 1) against 26.1.2 source
 
-Dynamically scales how often distant entities tick their AI goal/target
-selectors and brain, based on squared distance from the nearest player -
-ported from Pufferfish (gg.pufferfish.pufferfish, ver/1.21 branch,
-0009-Dynamic-Activation-of-Brain.patch).
+Re-applied Dynamic Activation of Brain's actual intent to current
+26.1.2 source across all 18 files the original patch touches. Most
+mob classes (Allay/Axolotl/Frog/Tadpole/Goat/Hoglin/Piglin/Warden)
+needed only the mechanical behaviorTick-gated brain.tick() pattern
+re-applied around a profilerFiller->profiler variable rename. Mob.java,
+GoalSelector.java, VillagerPanicTrigger.java, Villager.java needed the
+same real logic re-applied around parameter renames
+(gameTime->timestamp, owner->body) and one new guard clause
+(!this.aware) Mob#inactiveTick() gained since the patch was written.
+ServerLevel.java, ActivationRange.java, DedicatedServer.java,
+Entity.java, EntityType.java, and the new SPaperConfig.java all matched
+the original patch's expected context exactly (Identifier class name
+confirmed still correct in 26.1.2).
 
-Adds a new SPaperConfig scaffold (com.swag617.spaper.SPaperConfig) following
-the self-registering static-field/private-loader-method convention documented
-in CONTRIBUTING.md, since no config class existed anywhere in SPaper yet.
-Uses Bukkit's own YamlConfiguration rather than pulling in Pufferfish's
-simpleyaml dependency, since comment-preservation isn't needed for this
-first config surface.
-
-Adapted for SPaper's current 26.2 source (drift from the original Pufferfish
-patch was minor and version-cosmetic, not structural):
-- profilerFiller -> profiler local variable renames (Mob, ServerLevel, every
-  touched animal/monster class, Villager)
-- Mob#inactiveTick() gained a `!this.aware` guard since the patch was written;
-  DAB's checks are inserted after it, not replacing it
-- EntityType's @Nullable annotation is now inline on the description field
-- Villager moved from net.minecraft.world.entity.npc to
-  net.minecraft.world.entity.npc.villager
-
-Configurable via spaper.yml: dab.enabled, dab.start-distance,
-dab.max-tick-freq, dab.activation-dist-mod, dab.blacklisted-entities.
-
-Verified: clean compile, clean server boot (Done in ~6s, no exceptions),
-spaper.yml generated with correct defaults on first run. Full live
-distance-scaling behavior needs a connected client to exercise
-(ActivationRange only iterates online players) - not verified in this
-session beyond code review against the real current source.
+Not yet compile-verified: this branch's paper-server/ content has ~100
+unrelated compile errors against 26.1.2's evolved CraftBukkit APIs
+(separate, substantial work - see outer repo commit).
 
 diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
 new file mode 100644
@@ -147,7 +134,7 @@ index 0000000000000000000000000000000000000000..18c2c4e55a3453ae732e7545017a6a69
 +}
 +// SPaper end - SPaperConfig scaffold
 diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
-index c18823746ab2edcab536cb1589b7720e3af07e0f..5103f4e48e4920e4a01c32fcf76495d20fbc5f48 100644
+index ce6b57eeeeb1bd652f4bb53c19dcfbc05126c7e9..b6e6435161563a3ee031cb3895fda4347de2353d 100644
 --- a/io/papermc/paper/entity/activation/ActivationRange.java
 +++ b/io/papermc/paper/entity/activation/ActivationRange.java
 @@ -165,6 +165,24 @@ public final class ActivationRange {
@@ -176,10 +163,10 @@ index c18823746ab2edcab536cb1589b7720e3af07e0f..5103f4e48e4920e4a01c32fcf76495d2
          }
      }
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
-index eb06d8f012684845146429832e977e6c1ddcd62b..dd689c6bcd3aa1d9d109c0a10ba9c081d2c99585 100644
+index 6a5d404e570ede5d49c82bccc30aa75ddd58983b..6a3637e5e70544f1f85ccd1989cc092b99a5d237 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
 +++ b/net/minecraft/server/dedicated/DedicatedServer.java
-@@ -261,6 +261,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+@@ -277,6 +277,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
          this.paperConfigurations.initializeGlobalConfiguration(this.registryAccess());
          this.paperConfigurations.initializeWorldDefaultsConfiguration(this.registryAccess());
          // Paper end - initialize global and world-defaults configuration
@@ -188,22 +175,22 @@ index eb06d8f012684845146429832e977e6c1ddcd62b..dd689c6bcd3aa1d9d109c0a10ba9c081
          // Paper start - fix converting txt to json file; convert old users earlier after PlayerList creation but before file load/save
          if (this.convertOldUsers()) {
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index dc65503a2d785d64d37b76b0303f51cf66d9769a..1afb4dc1d7f0a9dc037054c5612bd67b78bc4b4b 100644
+index 229ff740e0418a05d824a67401ae6f105b4c3642..112294a5d24070f8950321e3466ad098e0072b26 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
-@@ -835,6 +835,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+@@ -869,6 +869,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              this.entityTickList
                  .forEach(
                      entity -> {
 +                        entity.activatedPriorityReset = false; // SPaper - DAB (ported from Pufferfish)
                          if (!entity.isRemoved()) {
                              if (!tickRateManager.isEntityFrozen(entity)) {
-                                 profilerFiller.push("checkDespawn");
+                                 profiler.push("checkDespawn");
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index 3bf618f1d756bad7755a87803132bd731e7c41be..50d41d48f12e1c35cd2b8502267fcdc48f1934ac 100644
+index 74a2b3dcd303b25e9c26f3e4d4220b390b32f1d5..f048dda6166032f18c5d4124afc38932b0e51136 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
-@@ -366,6 +366,8 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
+@@ -380,6 +380,8 @@ public abstract class Entity
      public boolean freezeLocked = false; // Paper - Freeze Tick Lock API
      public boolean fixedPose = false; // Paper - Expand Pose API
      private final int despawnTime; // Paper - entity despawn time limit
@@ -213,10 +200,10 @@ index 3bf618f1d756bad7755a87803132bd731e7c41be..50d41d48f12e1c35cd2b8502267fcdc4
      public final io.papermc.paper.entity.activation.ActivationType activationType = io.papermc.paper.entity.activation.ActivationType.activationTypeFor(this); // Paper - EAR 2/tracking ranges
      // Paper start - EAR 2
 diff --git a/net/minecraft/world/entity/EntityType.java b/net/minecraft/world/entity/EntityType.java
-index abccad13c2bb3a33e98ad8eb6d7f08c0ef021811..c121cab3d9b8b206f5f74882c4430f63166fe570 100644
+index 1ee78f52205cbb0b254a28999f3707ccccbe998e..b93e164ccb120ac13642eb1dfc3e3726e1c2b9f1 100644
 --- a/net/minecraft/world/entity/EntityType.java
 +++ b/net/minecraft/world/entity/EntityType.java
-@@ -1221,6 +1221,7 @@ public class EntityType<T extends Entity> implements FeatureElement, EntityTypeT
+@@ -1219,6 +1219,7 @@ public class EntityType<T extends Entity> implements EntityTypeTest<Entity, T>,
      private final int clientTrackingRange;
      private final int updateInterval;
      private final String descriptionId;
@@ -225,13 +212,13 @@ index abccad13c2bb3a33e98ad8eb6d7f08c0ef021811..c121cab3d9b8b206f5f74882c4430f63
      private final Optional<ResourceKey<LootTable>> lootTable;
      private final EntityDimensions dimensions;
 diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
-index 92175cc019750e829fcad7691a937024c2649882..19302568932ad8a6992c279b78a37cce78801fc7 100644
+index ea144213f5ac2f813c9007113e4066a3295a7f76..c7602206c092075322f8c5b28ab510604bc270ab 100644
 --- a/net/minecraft/world/entity/Mob.java
 +++ b/net/minecraft/world/entity/Mob.java
-@@ -221,10 +221,10 @@ public abstract class Mob extends LivingEntity implements EquipmentUser, Leashab
-     @Override
+@@ -216,10 +216,10 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
      public void inactiveTick() {
          super.inactiveTick();
+         if (!this.aware) return; // Paper - Do not tick AI for inactive unaware mobs
 -        if (this.goalSelector.inactiveTick()) {
 +        if (this.goalSelector.inactiveTick(this.activatedPriority, true)) { // SPaper - DAB (ported from Pufferfish)
              this.goalSelector.tick();
@@ -241,46 +228,46 @@ index 92175cc019750e829fcad7691a937024c2649882..19302568932ad8a6992c279b78a37cce
              this.targetSelector.tick();
          }
      }
-@@ -810,16 +810,20 @@ public abstract class Mob extends LivingEntity implements EquipmentUser, Leashab
-         int i = this.tickCount + this.getId();
-         if (i % 2 != 0 && this.tickCount > 1) {
-             profilerFiller.push("targetSelector");
+@@ -817,16 +817,20 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         int idBasedTickCount = this.tickCount + this.getId();
+         if (idBasedTickCount % 2 != 0 && this.tickCount > 1) {
+             profiler.push("targetSelector");
 +            if (this.targetSelector.inactiveTick(this.activatedPriority, false)) // SPaper - DAB (ported from Pufferfish)
              this.targetSelector.tickRunningGoals(false);
-             profilerFiller.pop();
-             profilerFiller.push("goalSelector");
+             profiler.pop();
+             profiler.push("goalSelector");
 +            if (this.goalSelector.inactiveTick(this.activatedPriority, false)) // SPaper - DAB (ported from Pufferfish)
              this.goalSelector.tickRunningGoals(false);
-             profilerFiller.pop();
+             profiler.pop();
          } else {
-             profilerFiller.push("targetSelector");
+             profiler.push("targetSelector");
 +            if (this.targetSelector.inactiveTick(this.activatedPriority, false)) // SPaper - DAB (ported from Pufferfish)
              this.targetSelector.tick();
-             profilerFiller.pop();
-             profilerFiller.push("goalSelector");
+             profiler.pop();
+             profiler.push("goalSelector");
 +            if (this.goalSelector.inactiveTick(this.activatedPriority, false)) // SPaper - DAB (ported from Pufferfish)
              this.goalSelector.tick();
-             profilerFiller.pop();
+             profiler.pop();
          }
 diff --git a/net/minecraft/world/entity/ai/behavior/VillagerPanicTrigger.java b/net/minecraft/world/entity/ai/behavior/VillagerPanicTrigger.java
-index 389f773e22872778fc434ad47f3a983b490a0284..8c0a35272fc0c44f15eaf46c9ac3d9d4a98980ca 100644
+index bb037ea27688a06bb0d8141ef25d2543d34aba80..6e90caf36e7205916231711fb41b20a5b2954d56 100644
 --- a/net/minecraft/world/entity/ai/behavior/VillagerPanicTrigger.java
 +++ b/net/minecraft/world/entity/ai/behavior/VillagerPanicTrigger.java
 @@ -36,7 +36,11 @@ public class VillagerPanicTrigger extends Behavior<Villager> {
  
      @Override
-     protected void tick(ServerLevel level, Villager owner, long gameTime) {
--        if (gameTime % 100L == 0L) {
+     protected void tick(final ServerLevel level, final Villager body, final long timestamp) {
+-        if (timestamp % 100L == 0L) {
 +        // SPaper start - DAB (ported from Pufferfish)
-+        if (owner.nextGolemPanic < 0) owner.nextGolemPanic = gameTime + 100;
-+        if (--owner.nextGolemPanic < gameTime) {
-+            owner.nextGolemPanic = -1;
++        if (body.nextGolemPanic < 0) body.nextGolemPanic = timestamp + 100;
++        if (--body.nextGolemPanic < timestamp) {
++            body.nextGolemPanic = -1;
 +            // SPaper end - DAB
-             owner.spawnGolemIfNeeded(level, gameTime, 3);
+             body.spawnGolemIfNeeded(level, timestamp, 3);
          }
      }
 diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
-index 859b859d29b637200cf7c9a0bd52d9f712413e3d..45d64279c69ffe5ab6609f1e7552c33c0a19cc3a 100644
+index 1ddf8796d14d472bec48546f25ac4583d483c8e9..9b52824d7effa143d14b4c1ec0a4e17f05bb7020 100644
 --- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
 +++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
 @@ -36,10 +36,14 @@ public class GoalSelector {
@@ -299,166 +286,166 @@ index 859b859d29b637200cf7c9a0bd52d9f712413e3d..45d64279c69ffe5ab6609f1e7552c33c
 +    // SPaper end - DAB
  
      public boolean hasTasks() {
-         for (WrappedGoal task : this.availableGoals) {
+         for (final WrappedGoal task : this.availableGoals) {
 diff --git a/net/minecraft/world/entity/animal/allay/Allay.java b/net/minecraft/world/entity/animal/allay/Allay.java
-index 0591dc9c39f94768c5ebf74cad7bae98921ff66c..e9b53f050c116f538e70285019208a76433ea943 100644
+index 69638b9f5c4631ec056ec8066d091e553d814252..1c92d140d88b5c2aa75c75ba4e526a4081d88273 100644
 --- a/net/minecraft/world/entity/animal/allay/Allay.java
 +++ b/net/minecraft/world/entity/animal/allay/Allay.java
-@@ -223,10 +223,12 @@ public class Allay extends PathfinderMob implements InventoryCarrier, VibrationS
+@@ -205,10 +205,12 @@ public class Allay extends PathfinderMob implements InventoryCarrier, VibrationS
          return 0.4F;
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("allayBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("allayBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
-         profilerFiller.push("allayActivityUpdate");
+         profiler.pop();
+         profiler.push("allayActivityUpdate");
 diff --git a/net/minecraft/world/entity/animal/axolotl/Axolotl.java b/net/minecraft/world/entity/animal/axolotl/Axolotl.java
-index 2e5291af79a04ff7ebfc533596a008b404571214..d9e20d70fdeb1ded0e2a4563212297f1f8211070 100644
+index 317e16e3a78a7d7af71b83cc25f5a00b474bc12a..8b54074529ea94fad75d28fa7df7dc08a71d5d10 100644
 --- a/net/minecraft/world/entity/animal/axolotl/Axolotl.java
 +++ b/net/minecraft/world/entity/animal/axolotl/Axolotl.java
-@@ -324,10 +324,12 @@ public class Axolotl extends Animal implements Bucketable {
+@@ -361,10 +361,12 @@ public class Axolotl extends Animal implements Bucketable {
          return true;
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("axolotlBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("axolotlBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
-         profilerFiller.push("axolotlActivityUpdate");
+         profiler.pop();
+         profiler.push("axolotlActivityUpdate");
 diff --git a/net/minecraft/world/entity/animal/frog/Frog.java b/net/minecraft/world/entity/animal/frog/Frog.java
-index 09d817aa34d4a6d8a49d614087f9942d75e673e8..26fe3393ff1f3089a506b926e6a9f520e3e1a956 100644
+index ef9f543aea1e88e1f81d888c7b21aeac934f102b..e079c1a3c80ebb537edee9652ba073048a024d50 100644
 --- a/net/minecraft/world/entity/animal/frog/Frog.java
 +++ b/net/minecraft/world/entity/animal/frog/Frog.java
-@@ -200,10 +200,12 @@ public class Frog extends Animal {
+@@ -172,10 +172,12 @@ public class Frog extends Animal {
          VariantUtils.readVariant(input, Registries.FROG_VARIANT).ifPresent(this::setVariant);
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("frogBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("frogBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
-         profilerFiller.push("frogActivityUpdate");
+         profiler.pop();
+         profiler.push("frogActivityUpdate");
 diff --git a/net/minecraft/world/entity/animal/frog/Tadpole.java b/net/minecraft/world/entity/animal/frog/Tadpole.java
-index f65cfb908aac16e6df4d209c6b5c3ee5065289d3..6ce5c99427e9fd44607dece9604b2af1097857fa 100644
+index 3d4bfeae2fddb9ace26e7dea8870704d8309862b..43f5b0d5811d5d0aec157d5e69a3fc7e85208a64 100644
 --- a/net/minecraft/world/entity/animal/frog/Tadpole.java
 +++ b/net/minecraft/world/entity/animal/frog/Tadpole.java
-@@ -97,10 +97,12 @@ public class Tadpole extends AbstractFish {
+@@ -81,10 +81,12 @@ public class Tadpole extends AbstractFish {
          return SoundEvents.TADPOLE_FLOP;
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("tadpoleBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("tadpoleBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
-         profilerFiller.push("tadpoleActivityUpdate");
+         profiler.pop();
+         profiler.push("tadpoleActivityUpdate");
 diff --git a/net/minecraft/world/entity/animal/goat/Goat.java b/net/minecraft/world/entity/animal/goat/Goat.java
-index 9f41c1ff3e75cf9164dee0853aeef4bfc473126b..36f2ffd9732e19f868e36ac3ffebb10c07389789 100644
+index 7573f6d8a408ace4e25d1d12fc5796238ca36294..df10556373644d4bfb45744eb261cde236755270 100644
 --- a/net/minecraft/world/entity/animal/goat/Goat.java
 +++ b/net/minecraft/world/entity/animal/goat/Goat.java
-@@ -187,10 +187,12 @@ public class Goat extends Animal {
-         return (Brain<Goat>)super.getBrain();
+@@ -166,10 +166,12 @@ public class Goat extends Animal {
+         return (Brain<Goat>) super.getBrain();
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("goatBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goatBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
-         profilerFiller.push("goatActivityUpdate");
+         profiler.pop();
+         profiler.push("goatActivityUpdate");
 diff --git a/net/minecraft/world/entity/monster/hoglin/Hoglin.java b/net/minecraft/world/entity/monster/hoglin/Hoglin.java
-index 330d831abb22aba9f6f60c0174769a0e78411dfd..e11de48591ee179dcb05872ae5e2ada9fd55bf89 100644
+index 288d03cd7fcf4d3e1536a0d692c31a0343063a8c..2010aa37a8980e214243e7bba47a0e85d115be1b 100644
 --- a/net/minecraft/world/entity/monster/hoglin/Hoglin.java
 +++ b/net/minecraft/world/entity/monster/hoglin/Hoglin.java
-@@ -161,10 +161,12 @@ public class Hoglin extends Animal implements Enemy, HoglinBase {
-         return (Brain<Hoglin>)super.getBrain();
+@@ -132,10 +132,12 @@ public class Hoglin extends Animal implements Enemy, HoglinBase {
+         return (Brain<Hoglin>) super.getBrain();
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("hoglinBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("hoglinBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
+         profiler.pop();
          HoglinAi.updateActivity(this);
 diff --git a/net/minecraft/world/entity/monster/piglin/Piglin.java b/net/minecraft/world/entity/monster/piglin/Piglin.java
-index 2497779f96e3b6c7e7aa048c2047c04f06cb7ede..856937d2fcebe7b4486a540b2c1806d6cc01f1f5 100644
+index b0e8b2db95aa5a0f53ddf8c7d082963dc693f879..4b508940539c17a9acaad74041d499599d4c1d71 100644
 --- a/net/minecraft/world/entity/monster/piglin/Piglin.java
 +++ b/net/minecraft/world/entity/monster/piglin/Piglin.java
-@@ -310,10 +310,12 @@ public class Piglin extends AbstractPiglin implements CrossbowAttackMob, Invento
+@@ -278,10 +278,12 @@ public class Piglin extends AbstractPiglin implements CrossbowAttackMob, Invento
          return !this.cannotHunt;
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("piglinBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("piglinBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
+         profiler.pop();
          PiglinAi.updateActivity(this);
 diff --git a/net/minecraft/world/entity/monster/warden/Warden.java b/net/minecraft/world/entity/monster/warden/Warden.java
-index 3b931c6105ea14add0d2a60dc19cc3601a092a3b..7d7b03dca4c5833ae72bd1c28aed23a5eeff3fb2 100644
+index 72332ef3956b0cc1550221dfa6179ea0a6ecc87a..08e7860fc4b427126f60bb4bbe7f07f5a55f86ba 100644
 --- a/net/minecraft/world/entity/monster/warden/Warden.java
 +++ b/net/minecraft/world/entity/monster/warden/Warden.java
-@@ -276,10 +276,12 @@ public class Warden extends Monster implements VibrationSystem {
+@@ -284,10 +284,12 @@ public class Warden extends Monster implements VibrationSystem {
          }
      }
  
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("wardenBrain");
+     protected void customServerAiStep(final ServerLevel level) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("wardenBrain");
 +        if (this.behaviorTick++ % this.activatedPriority == 0) // SPaper - DAB (ported from Pufferfish)
          this.getBrain().tick(level, this);
-         profilerFiller.pop();
+         profiler.pop();
          super.customServerAiStep(level);
 diff --git a/net/minecraft/world/entity/npc/villager/Villager.java b/net/minecraft/world/entity/npc/villager/Villager.java
-index 89844d7e804cc8a2110b694e448bc5993991bea7..c72585402f3fa47ef1055eb2f06242f57934e6f7 100644
+index e4ba6e200e85f4e226d6a3e68db734f277b89226..606f79501948fb32402b21f3c200c93cd1b7d091 100644
 --- a/net/minecraft/world/entity/npc/villager/Villager.java
 +++ b/net/minecraft/world/entity/npc/villager/Villager.java
-@@ -288,6 +288,8 @@ public class Villager extends AbstractVillager implements ReputationEventHandler
+@@ -263,6 +263,8 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
      }
      // Paper end - EAR 2
  
 +    public long nextGolemPanic = -1; // SPaper - DAB (ported from Pufferfish)
 +    private int behaviorTick = 0; // SPaper - DAB (ported from Pufferfish)
      @Override
-     protected void customServerAiStep(ServerLevel level) {
+     protected void customServerAiStep(final ServerLevel level) {
          // Paper start - EAR 2
-@@ -297,7 +299,11 @@ public class Villager extends AbstractVillager implements ReputationEventHandler
+@@ -272,7 +274,11 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
          // Paper end - EAR 2
-         ProfilerFiller profilerFiller = Profiler.get();
-         profilerFiller.push("villagerBrain");
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("villagerBrain");
 -        if (!inactive) this.getBrain().tick(level, this); // Paper - EAR 2
 +        // SPaper start - DAB (ported from Pufferfish)
 +        if (!inactive && this.behaviorTick++ % this.activatedPriority == 0) {
 +            this.getBrain().tick(level, this); // Paper
 +        }
 +        // SPaper end - DAB
-         profilerFiller.pop();
+         profiler.pop();
          if (this.assignProfessionWhenSpawned) {
              this.assignProfessionWhenSpawned = false;
