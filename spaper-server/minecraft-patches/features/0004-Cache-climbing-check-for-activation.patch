@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 16 Sep 2026 22:03:29 -0400
+Subject: [PATCH] Cache climbing check for activation
+
+
+diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
+index b6e6435161563a3ee031cb3895fda4347de2353d..7c3d4a8cc9a935f267816cd5f7d2b6232969d2b6 100644
+--- a/io/papermc/paper/entity/activation/ActivationRange.java
++++ b/io/papermc/paper/entity/activation/ActivationRange.java
+@@ -239,7 +239,7 @@ public final class ActivationRange {
+         }
+         // special cases.
+         if (entity instanceof final LivingEntity living) {
+-            if (living.blockPosition().equals(living.getLastClimbablePos().orElse(null)) || living.jumping || living.hurtTime > 0 || !living.activeEffects.isEmpty() || living.isFreezing()) {
++            if (living.onClimbableCached() || living.jumping || living.hurtTime > 0 || !living.activeEffects.isEmpty() || living.isFreezing()) { // SPaper - cache climbing check for activation (ported from Pufferfish)
+                 return 1;
+             }
+             if (entity instanceof final Mob mob && mob.getTarget() != null) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 358ff4330102a058c86d8209374d8cb9dd18b6ad..73b8b2dc4a3b59ec8c372816544380d988dcc93e 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -263,6 +263,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private long lastKineticHitFeedbackTime = -2147483648L;
+     private BlockPos lastPos;
+     private Optional<BlockPos> lastClimbablePos = Optional.empty();
++    // SPaper start - cache climbing check for activation (ported from Pufferfish)
++    private boolean spaperCachedOnClimbable = false;
++    private @Nullable BlockPos spaperLastClimbingCheckPos = null;
++    // SPaper end - cache climbing check for activation
+     private @Nullable DamageSource lastDamageSource;
+     private long lastDamageStamp;
+     protected int autoSpinAttackTicks;
+@@ -2176,6 +2180,20 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         return this.lastClimbablePos;
+     }
+ 
++    // SPaper start - cache climbing check for activation (ported from Pufferfish)
++    // onClimbable() does a block-state lookup at the entity's current position on every call; ActivationRange
++    // calls it on every living entity on every activation-range pass, so cache the result per block position
++    // instead of recomputing it every time the entity hasn't actually moved to a new block.
++    public boolean onClimbableCached() {
++        BlockPos currentPos = this.blockPosition();
++        if (!currentPos.equals(this.spaperLastClimbingCheckPos)) {
++            this.spaperCachedOnClimbable = this.onClimbable();
++            this.spaperLastClimbingCheckPos = currentPos;
++        }
++        return this.spaperCachedOnClimbable;
++    }
++    // SPaper end - cache climbing check for activation
++
+     public boolean onClimbable() {
+         if (this.isSpectator()) {
+             return false;
