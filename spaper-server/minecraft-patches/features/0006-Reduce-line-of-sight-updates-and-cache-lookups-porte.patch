@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 16 Sep 2026 22:29:00 -0400
+Subject: [PATCH] Reduce line of sight updates and cache lookups (ported from
+ Gale/Petal)
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index bfbef5e76a7f89f5ec09d42896c98ea0d63e0594..b398c212244cd26f3d6fe0d557138d9b762a9539 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -100,6 +100,20 @@ public final class SPaperConfig {
+         throttleInactiveGoalSelectorTickRate = getInt("throttle-inactive-goal-selector.tick-rate", 20);
+     }
+ 
++    // Reduce line of sight updates and cache lookups (ported from Gale, itself based on
++    // Petal's "reduce sensor work"). A Mob's line-of-sight cache (see Sensing.java) used to be
++    // wiped completely every single tick, forcing a fresh raycast for every tracked entity
++    // every tick even though visibility rarely flips that fast. This spreads the cache's
++    // eviction out over N ticks instead of clearing it all at once, so each cached result
++    // survives up to N ticks before being re-checked - same "reduce non-critical work scaling
++    // with entity count" family as DAB and the goal-selector throttle above. A value of 1 (or
++    // less) disables this and restores the original clear-every-tick behavior exactly.
++    public static int reduceLineOfSightUpdatesInterval;
++
++    private static void reduceLineOfSightUpdates() {
++        reduceLineOfSightUpdatesInterval = getInt("reduce-line-of-sight-updates.interval", 4);
++    }
++
+     // Server health monitoring (/spaper health command + server GUI panel)
+     public static boolean healthCommandEnabled;
+     public static boolean healthGuiPanelEnabled;
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
+index 79c90367743dd1dc460b1a00a65e26407c0e724d..73c3949f5faa933862608d8eb3a861dc389a3c24 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensing.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
+@@ -1,52 +1,95 @@
+ package net.minecraft.world.entity.ai.sensing;
+ 
+-import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+-import it.unimi.dsi.fastutil.ints.IntSet;
++import com.swag617.spaper.SPaperConfig; // SPaper - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++import it.unimi.dsi.fastutil.ints.Int2IntMap; // SPaper - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap; // SPaper - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++import it.unimi.dsi.fastutil.ints.IntArrayList; // SPaper - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++import it.unimi.dsi.fastutil.ints.IntList; // SPaper - reduce line of sight updates and cache lookups (ported from Gale/Petal)
+ import net.minecraft.util.profiling.Profiler;
+ import net.minecraft.util.profiling.ProfilerFiller;
+ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.entity.Mob;
++import org.jetbrains.annotations.Nullable; // SPaper - reduce line of sight updates and cache lookups (ported from Gale/Petal)
+ 
+ public class Sensing {
+     private final Mob mob;
+-    // SPaper start - initialize line of sight cache with low capacity (ported from Gale)
+-    // A mob's sensing rarely tracks more than 1-2 seen/unseen entities at once (typically just
+-    // its current target and maybe one other nearby entity), so the default fastutil capacity of
+-    // 16 over-allocates on every single Mob spawned - this is created once per mob, so the saving
+-    // scales directly with total mob count.
+-    private final IntSet seen = new IntOpenHashSet(2);
+-    private final IntSet unseen = new IntOpenHashSet(2);
+-    // SPaper end - initialize line of sight cache with low capacity (ported from Gale)
++    // SPaper start - reduce line of sight updates and cache lookups (ported from Gale/Petal,
++    // itself based on Petal's "reduce sensor work"). Replaces the old two-IntSet seen/unseen
++    // scheme with a single map (one lookup instead of up to two on the hasLineOfSight hot
++    // path), still sized at capacity 2 per the earlier SPaper/Gale allocation fix above this
++    // comment used to live at. Values are SEEN/UNSEEN below rather than Gale's raw 1/2 literals.
++    private static final int SEEN = 1;
++    private static final int UNSEEN = 2;
++    private final Int2IntMap seen = new Int2IntOpenHashMap(2);
++
++    // The original behavior clears the whole cache every tick, forcing a fresh (expensive)
++    // raycast for every tracked entity every tick even though line-of-sight rarely flips that
++    // fast. Instead, each cached result is placed in one of N "expiring" buckets (N = the
++    // configured interval) and only the bucket whose turn it is gets evicted each tick, so any
++    // individual result survives for up to N ticks before being re-checked - same idea as DAB
++    // and the goal-selector throttle: pay full cost less often for something that rarely
++    // changes moment to moment. A configured interval of 1 (or less) disables this and falls
++    // back to the original clear-every-tick behavior exactly.
++    private final IntList @Nullable [] expiring;
++    private int currentCacheAddIndex = 0;
++    private int nextToExpireIndex = 1;
++    // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
+ 
+     public Sensing(final Mob mob) {
+         this.mob = mob;
++        // SPaper start - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++        int updateLineOfSightInterval = SPaperConfig.reduceLineOfSightUpdatesInterval;
++        if (updateLineOfSightInterval <= 1) {
++            this.expiring = null;
++        } else {
++            this.expiring = new IntList[updateLineOfSightInterval];
++            for (int i = 0; i < updateLineOfSightInterval; i++) {
++                this.expiring[i] = new IntArrayList(0);
++            }
++        }
++        // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
+     }
+ 
+     public void tick() {
+-        this.seen.clear();
+-        this.unseen.clear();
++        // SPaper start - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++        if (this.expiring == null) {
++            this.seen.clear();
++        } else {
++            IntList expiringNow = this.expiring[this.nextToExpireIndex];
++            expiringNow.forEach(this.seen::remove);
++            expiringNow.clear();
++            this.currentCacheAddIndex++;
++            if (this.currentCacheAddIndex == this.expiring.length) {
++                this.currentCacheAddIndex = 0;
++            }
++            this.nextToExpireIndex++;
++            if (this.nextToExpireIndex == this.expiring.length) {
++                this.nextToExpireIndex = 0;
++            }
++        }
++        // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
+     }
+ 
+-    public boolean hasLineOfSight(final Entity target) {
+-        int targetId = target.getId();
+-        if (this.seen.contains(targetId)) {
++    public boolean hasLineOfSight(Entity entity) {
++        int id = entity.getId();
++        // SPaper start - reduce line of sight updates and cache lookups (ported from Gale/Petal)
++        int cached = this.seen.get(id);
++        if (cached == SEEN) {
+             return true;
+-        }
+-
+-        if (this.unseen.contains(targetId)) {
++        } else if (cached == UNSEEN) {
+             return false;
+-        }
+-
+-        ProfilerFiller profiler = Profiler.get();
+-        profiler.push("hasLineOfSight");
+-        boolean hasLineOfSight = this.mob.hasLineOfSight(target);
+-        profiler.pop();
+-        if (hasLineOfSight) {
+-            this.seen.add(targetId);
+         } else {
+-            this.unseen.add(targetId);
+-        }
++            ProfilerFiller profilerFiller = Profiler.get();
++            profilerFiller.push("hasLineOfSight");
++            boolean hasLineOfSight = this.mob.hasLineOfSight(entity);
++            profilerFiller.pop();
++            this.seen.put(id, hasLineOfSight ? SEEN : UNSEEN);
++            if (this.expiring != null) {
++                this.expiring[this.currentCacheAddIndex].add(id);
++            }
+ 
+-        return hasLineOfSight;
++            return hasLineOfSight;
++        }
++        // SPaper end - reduce line of sight updates and cache lookups (ported from Gale/Petal)
+     }
+ }

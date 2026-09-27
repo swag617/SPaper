@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 16 Sep 2026 22:17:34 -0400
+Subject: [PATCH] Initialize line of sight cache with low capacity
+
+
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensing.java b/net/minecraft/world/entity/ai/sensing/Sensing.java
+index 0da4d7d500e4297457081b4c83862296c9b92e72..79c90367743dd1dc460b1a00a65e26407c0e724d 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensing.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensing.java
+@@ -9,8 +9,14 @@ import net.minecraft.world.entity.Mob;
+ 
+ public class Sensing {
+     private final Mob mob;
+-    private final IntSet seen = new IntOpenHashSet();
+-    private final IntSet unseen = new IntOpenHashSet();
++    // SPaper start - initialize line of sight cache with low capacity (ported from Gale)
++    // A mob's sensing rarely tracks more than 1-2 seen/unseen entities at once (typically just
++    // its current target and maybe one other nearby entity), so the default fastutil capacity of
++    // 16 over-allocates on every single Mob spawned - this is created once per mob, so the saving
++    // scales directly with total mob count.
++    private final IntSet seen = new IntOpenHashSet(2);
++    private final IntSet unseen = new IntOpenHashSet(2);
++    // SPaper end - initialize line of sight cache with low capacity (ported from Gale)
+ 
+     public Sensing(final Mob mob) {
+         this.mob = mob;
