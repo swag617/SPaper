@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 26 Sep 2026 14:23:32 -0400
+Subject: [PATCH] Use identity-keyed fastutil maps for Brain's hot AI-tick
+ collections (Lithium)
+
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 07a9f94438fd82830c5e53ecb86d4dd6d67631b0..07e7caa4415c09d3c28f9d396b4d7263c5ff95eb 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -8,7 +8,10 @@ import com.google.common.collect.Sets;
+ import com.mojang.datafixers.util.Pair;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
++import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
++import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.objects.Reference2ReferenceLinkedOpenHashMap;
+ import java.util.Collection;
+ import java.util.List;
+ import java.util.Map;
+@@ -37,11 +40,23 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class Brain<E extends LivingEntity> {
+     private static final int SCHEDULE_UPDATE_DELAY = 20;
+-    private final Map<MemoryModuleType<?>, MemorySlot<?>> memories = Maps.newHashMap();
+-    private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = Maps.newLinkedHashMap();
++    // SPaper start - use identity-keyed fastutil maps for Brain's hot AI-tick lookups (ported from Lithium,
++    // net.caffeinemc.mods.lithium.mixin.collections.brain.BrainMixin, GPL-3.0). MemoryModuleType and SensorType
++    // are plain registry-singleton objects with no custom equals()/hashCode() (verified against current source),
++    // so identity comparison is exactly equivalent to their default Object-identity equals() - behavior-identical,
++    // just a faster map. Reference2ReferenceLinkedOpenHashMap preserves insertion order like the LinkedHashMap it
++    // replaces, since Sensor iteration order can matter. Value type kept as MemorySlot<?> (26.1.2's real current
++    // type - Minecraft refactored memory storage to wrap values in MemorySlot since this patch was written for
++    // 1.21.11's Optional<? extends ExpirableValue<?>>), only the map implementation itself is swapped.
++    private final Map<MemoryModuleType<?>, MemorySlot<?>> memories = new Reference2ObjectOpenHashMap<>();
++    private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = new Reference2ReferenceLinkedOpenHashMap<>();
++    // SPaper end
+     private final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> availableBehaviorsByPriority = Maps.newTreeMap();
+     private @Nullable EnvironmentAttribute<Activity> schedule;
+-    private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = Maps.newHashMap();
++    // SPaper - Activity has a real equals()/hashCode() (based on its name field, verified against current source),
++    // unlike MemoryModuleType/SensorType above, so this stays value-equality-based - a plain fastutil hashmap swap,
++    // not an identity map (matches Lithium's own deliberate choice here, not a naive full reference-ification).
++    private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = new Object2ObjectOpenHashMap<>();
+     private final Map<Activity, Set<MemoryModuleType<?>>> activityMemoriesToEraseWhenStopped = Maps.newHashMap();
+     private Set<Activity> coreActivities = Sets.newHashSet();
+     private final Set<Activity> activeActivities = Sets.newHashSet();
