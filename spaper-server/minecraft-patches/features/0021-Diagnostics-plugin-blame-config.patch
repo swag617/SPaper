@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:58:57 -0500
+Subject: [PATCH] Diagnostics: plugin-blame config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 277a4bde1bcb81790170393961b7acc8ee53fdd2..3eb02c769877f597f2d81b0ab6922e6e4c4e1d6d 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -139,6 +139,13 @@ public final class SPaperConfig {
+         diagnosticsSummaryIntervalMinutes = Math.max(1, getInt("diagnostics.exception-grouping.summary-interval-minutes", 5));
+     }
+ 
++    // Diagnostics: name the plugin that most likely caused each grouped error, in plain English.
++    public static boolean diagnosticsBlameEnabled;
++
++    private static void diagnosticsPluginBlame() {
++        diagnosticsBlameEnabled = getBoolean("diagnostics.plugin-blame.enabled", true);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);

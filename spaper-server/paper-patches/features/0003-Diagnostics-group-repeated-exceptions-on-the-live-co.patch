@@ -1,0 +1,1075 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:46:18 -0500
+Subject: [PATCH] Diagnostics: group repeated exceptions on the live console
+ (/spaper errors)
+
+Adds the self-contained com.swag617.spaper.diagnostics package (Bukkit/Paper
+API + Log4j only) and SPaperDiagnostics, its SPaper host. A Log4j filter on the
+TerminalConsole and ServerGuiConsole appenders lets the first occurrence of each
+distinct error through, hides repeats, and prints a periodic 'repeated N times'
+summary. The File appender is untouched, so logs/latest.log keeps every line.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fcd1ef5c0cfc221ae0770a1943385992be7564c
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+@@ -0,0 +1,88 @@
++package com.swag617.spaper;
++
++import com.swag617.spaper.compat.CompatKnownIssue;
++import com.swag617.spaper.compat.CompatKnownIssues;
++import com.swag617.spaper.diagnostics.Diagnostics;
++import com.swag617.spaper.diagnostics.DiagnosticsHost;
++import com.swag617.spaper.diagnostics.PluginRef;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import org.bukkit.Bukkit;
++import org.bukkit.plugin.Plugin;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * SPaper's host for the self-contained {@code com.swag617.spaper.diagnostics}
++ * package: the one place that knows about spaper.yml, the compatcheck known-issue
++ * list and the Bukkit plugin manager. Keeping this outside the package is what lets
++ * the package ship as a standalone plugin later with a different host.
++ */
++@DefaultQualifier(NonNull.class)
++public final class SPaperDiagnostics implements DiagnosticsHost {
++    private static final long PLUGIN_CACHE_MILLIS = 2000L;
++
++    private volatile List<PluginRef> cachedPlugins = List.of();
++    private volatile long cachedAt;
++
++    private SPaperDiagnostics() {
++    }
++
++    /** Called once, at the start of plugin loading. */
++    public static void install() {
++        try {
++            Diagnostics.install(new SPaperDiagnostics());
++        } catch (final RuntimeException | LinkageError e) {
++            org.apache.logging.log4j.LogManager.getLogger("SPaper").warn("[SPaper] Diagnostics failed to start; console output is unchanged", e);
++        }
++    }
++
++    @Override
++    public List<PluginRef> plugins() {
++        final long now = System.currentTimeMillis();
++        if (now - this.cachedAt < PLUGIN_CACHE_MILLIS) {
++            return this.cachedPlugins;
++        }
++        final List<PluginRef> refs = new ArrayList<>();
++        for (final Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
++            final ClassLoader loader = plugin.getClass().getClassLoader();
++            refs.add(new PluginRef(
++                plugin.getName(),
++                plugin.getPluginMeta().getVersion(),
++                loader == null ? null : loader.getName(),
++                plugin.getClass().getPackageName(),
++                plugin.isEnabled()
++            ));
++        }
++        this.cachedPlugins = List.copyOf(refs);
++        this.cachedAt = now;
++        return this.cachedPlugins;
++    }
++
++    @Override
++    public Optional<String> knownIssue(final String pluginName) {
++        final List<CompatKnownIssue> matches = CompatKnownIssues.matching(pluginName);
++        return matches.isEmpty() ? Optional.empty() : Optional.of(matches.get(0).summary());
++    }
++
++    @Override
++    public boolean groupingEnabled() {
++        return SPaperConfig.diagnosticsGroupingEnabled;
++    }
++
++    @Override
++    public int summaryIntervalMinutes() {
++        return SPaperConfig.diagnosticsSummaryIntervalMinutes;
++    }
++
++    @Override
++    public boolean blameEnabled() {
++        return false; // SPaper - enabled by the plugin-blame patch
++    }
++
++    @Override
++    public boolean bootReportEnabled() {
++        return false; // SPaper - enabled by the boot-report patch
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 9dc131c5d9de4b85c73e25e0a17d317c3b8eccf2..4e1a1f2a7b13b9223fd973ca6ef9a8ab4a63a0d5 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -5,8 +5,13 @@ import com.swag617.spaper.compat.CompatFinding;
+ import com.swag617.spaper.compat.CompatKnownIssue;
+ import com.swag617.spaper.compat.CompatPluginReport;
+ import com.swag617.spaper.compat.CompatScanner;
++import com.swag617.spaper.diagnostics.Diagnostics;
++import com.swag617.spaper.diagnostics.ErrorGroup;
+ import com.swag617.spaper.monitoring.SPaperHealthSnapshot;
+ import java.text.DecimalFormat;
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
+@@ -46,12 +51,13 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck");
++        this.usageMessage = "/spaper health|compatcheck|errors";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".compatcheck", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".errors", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -78,6 +84,9 @@ public final class SPaperCommand extends Command {
+             if ("compatcheck".startsWith(partial)) {
+                 completions.add("compatcheck");
+             }
++            if ("errors".startsWith(partial)) {
++                completions.add("errors");
++            }
+             return completions;
+         }
+         return Collections.emptyList();
+@@ -108,10 +117,41 @@ public final class SPaperCommand extends Command {
+             return this.executeCompatCheck(sender);
+         }
+ 
++        if (args[0].equalsIgnoreCase("errors")) {
++            if (!testPermission(sender, BASE_PERM + ".errors")) {
++                return true;
++            }
++            return this.executeErrors(sender);
++        }
++
+         sender.sendMessage(text("Usage: " + this.usageMessage, RED));
+         return false;
+     }
+ 
++    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
++
++    private boolean executeErrors(final CommandSender sender) {
++        final Diagnostics diagnostics = Diagnostics.current();
++        if (diagnostics == null) {
++            sender.sendMessage(text("SPaper diagnostics are not running.", RED));
++            return true;
++        }
++        final List<ErrorGroup> groups = diagnostics.groups().all();
++        if (groups.isEmpty()) {
++            sender.sendMessage(text("No errors recorded since startup.", GREEN));
++            return true;
++        }
++        sender.sendMessage(text("Errors since startup (" + groups.size() + " distinct, full traces in logs/latest.log)", GOLD));
++        for (final ErrorGroup group : groups) {
++            final String firstSeen = CLOCK.format(Instant.ofEpochMilli(group.firstSeenMillis()).atZone(ZoneId.systemDefault()));
++            sender.sendMessage(text(" " + group.label() + " ", YELLOW)
++                .append(text(group.plugin() + " ", GOLD))
++                .append(text(group.exceptionSimpleName(), RED))
++                .append(text(" first seen " + firstSeen + ", total " + String.format(Locale.ROOT, "%,d", group.total()), GRAY)));
++        }
++        return true;
++    }
++
+     private boolean executeHealth(final CommandSender sender) {
+         if (!SPaperConfig.healthCommandEnabled) {
+             sender.sendMessage(text("SPaper health monitoring is disabled (health.command-enabled in spaper.yml).", RED));
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java b/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..135cf2a4231b03bd9ff4a80ec0428646e7095c3a
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
+@@ -0,0 +1,102 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import org.apache.logging.log4j.core.LogEvent;
++import org.apache.logging.log4j.core.filter.AbstractFilter;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Attached to the live console appenders only (never the log file): lets the first
++ * occurrence of each distinct error through, denies repeats, and leaves counting to
++ * the periodic summary. {@code logs/latest.log} keeps every line because the file
++ * appender never sees this filter.
++ */
++@DefaultQualifier(NonNull.class)
++public final class ConsoleGroupingFilter extends AbstractFilter {
++    private final DiagnosticsHost host;
++    private final ErrorGroups groups;
++    private final DiagnosticsOutput out;
++
++    // The same event is offered to each console appender in turn; remember the last
++    // decision so the second appender gets the same answer instead of a "repeat".
++    private final Object lastLock = new Object();
++    private @Nullable Throwable lastThrown;
++    private Result lastResult = Result.NEUTRAL;
++
++    public ConsoleGroupingFilter(final DiagnosticsHost host, final ErrorGroups groups, final DiagnosticsOutput out) {
++        super(Result.NEUTRAL, Result.DENY);
++        this.host = host;
++        this.groups = groups;
++        this.out = out;
++    }
++
++    @Override
++    public Result filter(final LogEvent event) {
++        final Throwable thrown = event.getThrown();
++        if (thrown == null) {
++            return Result.NEUTRAL;
++        }
++        try {
++            synchronized (this.lastLock) {
++                if (thrown == this.lastThrown) {
++                    return this.lastResult;
++                }
++                final Result result = this.decide(event, thrown);
++                this.lastThrown = thrown;
++                this.lastResult = result;
++                return result;
++            }
++        } catch (final RuntimeException e) {
++            return Result.NEUTRAL; // never lose a line because diagnostics broke
++        }
++    }
++
++    private Result decide(final LogEvent event, final Throwable thrown) {
++        if (!this.host.groupingEnabled()) {
++            return Result.NEUTRAL;
++        }
++        final String plugin = this.pluginFor(event);
++        final String fingerprint = ErrorFingerprint.of(thrown, plugin, ErrorFingerprint.DEFAULT_FRAMES);
++        final String type = ErrorFingerprint.rootCause(thrown).getClass().getName();
++        final ErrorGroups.Occurrence occurrence = this.groups.record(fingerprint, plugin, type, event.getTimeMillis());
++        if (!occurrence.first()) {
++            return Result.DENY;
++        }
++        final ErrorGroup group = occurrence.group();
++        if (group != null) {
++            this.out.emit("[SPaper] Error " + group.label() + " (" + plugin + "): first occurrence, repeats will be summarized every "
++                + this.host.summaryIntervalMinutes() + "m. Full traces always go to logs/latest.log.");
++        }
++        return Result.NEUTRAL;
++    }
++
++    private String pluginFor(final LogEvent event) {
++        final String loggerName = event.getLoggerName();
++        if (loggerName != null) {
++            for (final PluginRef plugin : this.host.plugins()) {
++                if (plugin.name().equals(loggerName)) {
++                    return plugin.name();
++                }
++            }
++        }
++        return "server";
++    }
++
++    /** One line per group that repeated since the last call; empty when nothing did. */
++    public List<String> summaryLines() {
++        final List<String> lines = new ArrayList<>();
++        final int minutes = this.host.summaryIntervalMinutes();
++        for (final ErrorGroup group : this.groups.all()) {
++            final long repeats = group.takeSinceSummary();
++            if (repeats > 0) {
++                lines.add(String.format(Locale.ROOT, "[SPaper] %s repeated %,d %s in the last %dm (%s, %s)",
++                    group.label(), repeats, repeats == 1 ? "time" : "times", minutes, group.plugin(), group.exceptionSimpleName()));
++            }
++        }
++        return lines;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java b/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5b4d1b4415bad889f97d32ba4995e6b42c9b259
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java
+@@ -0,0 +1,70 @@
++package com.swag617.spaper.diagnostics;
++
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++import org.apache.logging.log4j.core.Appender;
++import org.apache.logging.log4j.core.LoggerContext;
++import org.apache.logging.log4j.core.filter.AbstractFilterable;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Entry point. {@link #install} wires the console filter onto the live console
++ * appenders ({@code TerminalConsole}, {@code ServerGuiConsole}) and starts the
++ * summary timer. The {@code File} appender is deliberately left alone so
++ * {@code logs/latest.log} keeps every raw line.
++ */
++@DefaultQualifier(NonNull.class)
++public final class Diagnostics {
++    static final String[] CONSOLE_APPENDERS = {"TerminalConsole", "ServerGuiConsole"};
++    // Root logger on purpose: Paper's console/file patterns print "[name] " before any
++    // non-root logger, and every line here already starts with "[SPaper]". Root keeps
++    // the line identical in the console, the server GUI and latest.log.
++    private static final Logger LOGGER = LogManager.getRootLogger();
++    private static volatile @Nullable Diagnostics current;
++
++    private final DiagnosticsHost host;
++    private final ErrorGroups groups;
++    private final DiagnosticsOutput out;
++    private final ConsoleGroupingFilter filter;
++
++    private Diagnostics(final DiagnosticsHost host) {
++        this.host = host;
++        this.groups = new ErrorGroups(ErrorGroups.DEFAULT_CAP);
++        this.out = new DiagnosticsOutput(LOGGER::info);
++        this.filter = new ConsoleGroupingFilter(host, this.groups, this.out);
++    }
++
++    public static synchronized Diagnostics install(final DiagnosticsHost host) {
++        final Diagnostics existing = current;
++        if (existing != null) {
++            return existing;
++        }
++        final Diagnostics diagnostics = new Diagnostics(host);
++        diagnostics.filter.start();
++        if (LogManager.getContext(false) instanceof LoggerContext context) {
++            for (final String name : CONSOLE_APPENDERS) {
++                final Appender appender = context.getConfiguration().getAppender(name);
++                if (appender instanceof AbstractFilterable filterable) {
++                    filterable.addFilter(diagnostics.filter);
++                }
++            }
++        }
++        diagnostics.out.startSummaries(host.summaryIntervalMinutes(), diagnostics.filter::summaryLines);
++        current = diagnostics;
++        return diagnostics;
++    }
++
++    public static @Nullable Diagnostics current() {
++        return current;
++    }
++
++    public ErrorGroups groups() {
++        return this.groups;
++    }
++
++    DiagnosticsHost host() {
++        return this.host;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/DiagnosticsHost.java b/src/main/java/com/swag617/spaper/diagnostics/DiagnosticsHost.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c274a9520c008d21f6647cbc3b26967ba88ecb87
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/DiagnosticsHost.java
+@@ -0,0 +1,31 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Everything the diagnostics package needs from whatever is hosting it. Inside
++ * SPaper this is {@code com.swag617.spaper.SPaperDiagnostics}; a standalone plugin
++ * build would supply its own implementation (its own config file, no known-issue
++ * list or a bundled one). Nothing in this package reaches past this interface into
++ * server internals.
++ */
++@DefaultQualifier(NonNull.class)
++public interface DiagnosticsHost {
++
++    /** Every installed plugin, enabled or not. May be called from any thread. */
++    List<PluginRef> plugins();
++
++    /** A one-line known-issue summary for this plugin, if the host knows one. */
++    Optional<String> knownIssue(String pluginName);
++
++    boolean groupingEnabled();
++
++    int summaryIntervalMinutes();
++
++    boolean blameEnabled();
++
++    boolean bootReportEnabled();
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/DiagnosticsOutput.java b/src/main/java/com/swag617/spaper/diagnostics/DiagnosticsOutput.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7675816f4b64afc5238141f548d67867e4a83248
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/DiagnosticsOutput.java
+@@ -0,0 +1,83 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.Executors;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Consumer;
++import java.util.function.Supplier;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * The only place this package writes log lines from. Everything goes through one
++ * daemon thread, never synchronously from the Log4j filter: the filter runs on
++ * Log4j's async appender thread, and logging from there could block on the async
++ * queue it is draining.
++ */
++@DefaultQualifier(NonNull.class)
++public final class DiagnosticsOutput {
++    private final Consumer<String> sink;
++    private final ScheduledExecutorService executor;
++
++    public DiagnosticsOutput(final Consumer<String> sink) {
++        this.sink = sink;
++        this.executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
++            final Thread thread = new Thread(runnable, "SPaper Diagnostics");
++            thread.setDaemon(true);
++            return thread;
++        });
++    }
++
++    public void emit(final String line) {
++        try {
++            this.executor.execute(() -> this.write(line));
++        } catch (final RejectedExecutionException ignored) {
++            // shut down
++        }
++    }
++
++    public void emitAll(final List<String> lines) {
++        try {
++            this.executor.execute(() -> lines.forEach(this::write));
++        } catch (final RejectedExecutionException ignored) {
++            // shut down
++        }
++    }
++
++    private void write(final String line) {
++        try {
++            this.sink.accept(line);
++        } catch (final RuntimeException ignored) {
++            // never let a broken sink kill the thread
++        }
++    }
++
++    public void startSummaries(final int minutes, final Supplier<List<String>> lines) {
++        final long period = Math.max(1, minutes);
++        this.executor.scheduleAtFixedRate(() -> {
++            try {
++                lines.get().forEach(this::write);
++            } catch (final RuntimeException ignored) {
++                // keep the schedule alive
++            }
++        }, period, period, TimeUnit.MINUTES);
++    }
++
++    /** Waits until everything queued before this call has been written. */
++    public boolean awaitIdle(final long timeoutMillis) throws InterruptedException {
++        final CountDownLatch latch = new CountDownLatch(1);
++        try {
++            this.executor.execute(latch::countDown);
++        } catch (final RejectedExecutionException e) {
++            return true;
++        }
++        return latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
++    }
++
++    public void shutdown() {
++        this.executor.shutdownNow();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/ErrorFingerprint.java b/src/main/java/com/swag617/spaper/diagnostics/ErrorFingerprint.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f99ab0f94e0883a0b010c4eea45dcd6b7704d71
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/ErrorFingerprint.java
+@@ -0,0 +1,47 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.Set;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Decides when two logged exceptions count as "the same error": same root-most
++ * exception type, same top stack frames (class, method and line), same blamed
++ * plugin. Line numbers are included on purpose - they are stable within one
++ * server build, and two different throw sites in one method are different bugs.
++ */
++@DefaultQualifier(NonNull.class)
++public final class ErrorFingerprint {
++
++    public static final int DEFAULT_FRAMES = 5;
++
++    private ErrorFingerprint() {
++    }
++
++    /**
++     * Follows {@link Throwable#getCause()} to the innermost cause, stopping at a
++     * cycle (a cause chain can legally loop back on itself via initCause).
++     */
++    public static Throwable rootCause(final Throwable throwable) {
++        final Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
++        Throwable current = throwable;
++        while (current.getCause() != null && seen.add(current)) {
++            current = current.getCause();
++        }
++        return current;
++    }
++
++    public static String of(final Throwable throwable, final String plugin, final int frames) {
++        final Throwable root = rootCause(throwable);
++        final StringBuilder key = new StringBuilder(root.getClass().getName());
++        final StackTraceElement[] trace = root.getStackTrace();
++        for (int i = 0; i < Math.min(frames, trace.length); i++) {
++            final StackTraceElement frame = trace[i];
++            key.append('|').append(frame.getClassName()).append('#').append(frame.getMethodName())
++                .append(':').append(frame.getLineNumber());
++        }
++        return key.append('|').append(plugin).toString();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/ErrorGroup.java b/src/main/java/com/swag617/spaper/diagnostics/ErrorGroup.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f10c142e18c424c31e4da65f1e25c09e7a683e9d
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/ErrorGroup.java
+@@ -0,0 +1,63 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.concurrent.atomic.AtomicLong;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** One distinct error seen since startup, with its running counts. */
++@DefaultQualifier(NonNull.class)
++public final class ErrorGroup {
++    private final int id;
++    private final String plugin;
++    private final String exceptionType;
++    private final long firstSeenMillis;
++    private final AtomicLong total = new AtomicLong(1);
++    private final AtomicLong sinceSummary = new AtomicLong();
++
++    ErrorGroup(final int id, final String plugin, final String exceptionType, final long firstSeenMillis) {
++        this.id = id;
++        this.plugin = plugin;
++        this.exceptionType = exceptionType;
++        this.firstSeenMillis = firstSeenMillis;
++    }
++
++    void repeat() {
++        this.total.incrementAndGet();
++        this.sinceSummary.incrementAndGet();
++    }
++
++    public int id() {
++        return this.id;
++    }
++
++    public String label() {
++        return "#E" + this.id;
++    }
++
++    public String plugin() {
++        return this.plugin;
++    }
++
++    /** Fully qualified class name of the root-most cause. */
++    public String exceptionType() {
++        return this.exceptionType;
++    }
++
++    public String exceptionSimpleName() {
++        final int dot = this.exceptionType.lastIndexOf('.');
++        return dot < 0 ? this.exceptionType : this.exceptionType.substring(dot + 1);
++    }
++
++    public long firstSeenMillis() {
++        return this.firstSeenMillis;
++    }
++
++    public long total() {
++        return this.total.get();
++    }
++
++    /** Repeats since the last call (the first occurrence is never counted as a repeat). */
++    public long takeSinceSummary() {
++        return this.sinceSummary.getAndSet(0);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/ErrorGroups.java b/src/main/java/com/swag617/spaper/diagnostics/ErrorGroups.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..27c3dbc29acdf48f7685999430766ab223cfc10f
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/ErrorGroups.java
+@@ -0,0 +1,58 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.CopyOnWriteArrayList;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Thread-safe registry of distinct errors, keyed by {@link ErrorFingerprint}. Ids are
++ * sequential per server run and kept in memory only. Past {@code cap} distinct
++ * errors, new ones are reported as untracked first occurrences so they still print in
++ * full - a runaway source of unique errors can't grow this without bound, and can't
++ * hide anything either.
++ */
++@DefaultQualifier(NonNull.class)
++public final class ErrorGroups {
++    public static final int DEFAULT_CAP = 500;
++
++    private final int cap;
++    private final Map<String, ErrorGroup> byFingerprint = new ConcurrentHashMap<>();
++    private final List<ErrorGroup> ordered = new CopyOnWriteArrayList<>();
++    private int nextId = 1;
++
++    public ErrorGroups(final int cap) {
++        this.cap = cap;
++    }
++
++    public record Occurrence(@Nullable ErrorGroup group, boolean first) {
++    }
++
++    public Occurrence record(final String fingerprint, final String plugin, final String exceptionType, final long nowMillis) {
++        ErrorGroup group = this.byFingerprint.get(fingerprint);
++        if (group == null) {
++            synchronized (this) {
++                group = this.byFingerprint.get(fingerprint);
++                if (group == null) {
++                    if (this.ordered.size() >= this.cap) {
++                        return new Occurrence(null, true);
++                    }
++                    group = new ErrorGroup(this.nextId++, plugin, exceptionType, nowMillis);
++                    this.byFingerprint.put(fingerprint, group);
++                    this.ordered.add(group);
++                    return new Occurrence(group, true);
++                }
++            }
++        }
++        group.repeat();
++        return new Occurrence(group, false);
++    }
++
++    /** Every tracked group, oldest first. */
++    public List<ErrorGroup> all() {
++        return List.copyOf(this.ordered);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/PluginRef.java b/src/main/java/com/swag617/spaper/diagnostics/PluginRef.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d7ccd943e5b58ac0b1692e4f8b1060df91ef2d2
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/PluginRef.java
+@@ -0,0 +1,25 @@
++package com.swag617.spaper.diagnostics;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * An immutable view of one installed plugin, as the diagnostics package needs it.
++ * Deliberately a plain value rather than a {@code org.bukkit.plugin.Plugin} so the
++ * pure parts of this package (blame, boot report) can be tested without a server.
++ *
++ * @param classLoaderName the plugin class loader's {@link ClassLoader#getName()}, which
++ *                        is what stack traces print before {@code //} (e.g.
++ *                        {@code ItemsAdder_4.0.16.jar}); null if unknown
++ * @param mainPackage     the package of the plugin's main class; null if unknown
++ */
++@DefaultQualifier(NonNull.class)
++public record PluginRef(
++    String name,
++    String version,
++    @Nullable String classLoaderName,
++    @Nullable String mainPackage,
++    boolean enabled
++) {
++}
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 716c3b17dc07eb2417dfb0084fe75dbd270f031a..2c19c0a42f0b49a0896d41881850b4f46120cf95 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -546,6 +546,7 @@ public final class CraftServer implements Server {
+     }
+ 
+     public void loadPlugins() {
++        com.swag617.spaper.SPaperDiagnostics.install(); // SPaper - diagnostics (exception grouping on the live console)
+         io.papermc.paper.plugin.entrypoint.LaunchEntryPointHandler.INSTANCE.enter(io.papermc.paper.plugin.entrypoint.Entrypoint.PLUGIN); // Paper - replace implementation
+     }
+ 
+diff --git a/src/test/java/com/swag617/spaper/SPaperTestSuite.java b/src/test/java/com/swag617/spaper/SPaperTestSuite.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1406b4c209814cbdb302b4fe644a1a1bc38bbe7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/SPaperTestSuite.java
+@@ -0,0 +1,16 @@
++package com.swag617.spaper;
++
++import org.junit.platform.suite.api.SelectPackages;
++import org.junit.platform.suite.api.Suite;
++import org.junit.platform.suite.api.SuiteDisplayName;
++
++/**
++ * Runs SPaper's own standalone unit tests. The build only executes classes
++ * matching {@code **TestSuite}, and Paper's suites select Paper's packages,
++ * so SPaper's tests need a suite of their own.
++ */
++@Suite(failIfNoTests = false)
++@SuiteDisplayName("SPaper standalone tests")
++@SelectPackages("com.swag617.spaper")
++public class SPaperTestSuite {
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java b/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a398167521925a2d4c961a1cb9d840791f8cfc49
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
+@@ -0,0 +1,126 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.concurrent.CopyOnWriteArrayList;
++import org.apache.logging.log4j.Level;
++import org.apache.logging.log4j.core.Filter;
++import org.apache.logging.log4j.core.LogEvent;
++import org.apache.logging.log4j.core.impl.Log4jLogEvent;
++import org.apache.logging.log4j.message.SimpleMessage;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ConsoleGroupingFilterTest {
++
++    private final List<String> sink = new CopyOnWriteArrayList<>();
++    private FakeHost host;
++    private DiagnosticsOutput out;
++    private ErrorGroups groups;
++    private ConsoleGroupingFilter filter;
++
++    @BeforeEach
++    void setUp() {
++        this.host = new FakeHost();
++        this.host.plugins.add(new PluginRef("SwagCore", "1.0.47", "SwagCore-1.0.47.jar", "com.SwagDev.SwagCore", true));
++        this.out = new DiagnosticsOutput(this.sink::add);
++        this.groups = new ErrorGroups(500);
++        this.filter = new ConsoleGroupingFilter(this.host, this.groups, this.out);
++    }
++
++    @AfterEach
++    void tearDown() {
++        this.out.shutdown();
++    }
++
++    private static Throwable sameSite() {
++        return new IllegalStateException("probe");
++    }
++
++    private static LogEvent event(final String logger, final Throwable thrown) {
++        return Log4jLogEvent.newBuilder()
++            .setLoggerName(logger)
++            .setLevel(Level.ERROR)
++            .setMessage(new SimpleMessage("Task failed"))
++            .setThrown(thrown)
++            .build();
++    }
++
++    private LogEvent[] twoEqualEvents() {
++        final LogEvent[] events = new LogEvent[2];
++        for (int i = 0; i < 2; i++) {
++            events[i] = event("SwagCore", sameSite());
++        }
++        return events;
++    }
++
++    @Test
++    void noThrowableIsNeutral() {
++        assertEquals(Filter.Result.NEUTRAL, this.filter.filter(event("SwagCore", null)));
++        assertEquals(0, this.groups.all().size());
++    }
++
++    @Test
++    void firstOccurrenceIsNeutralAndTagged() throws InterruptedException {
++        assertEquals(Filter.Result.NEUTRAL, this.filter.filter(twoEqualEvents()[0]));
++        assertTrue(this.out.awaitIdle(5000));
++        assertTrue(this.sink.stream().anyMatch(l -> l.contains("#E1") && l.contains("first occurrence")), this.sink.toString());
++    }
++
++    @Test
++    void repeatIsDenied() {
++        final LogEvent[] events = this.twoEqualEvents();
++        this.filter.filter(events[0]);
++        assertEquals(Filter.Result.DENY, this.filter.filter(events[1]));
++    }
++
++    @Test
++    void sameEventSecondAppenderSameDecision() {
++        final LogEvent e = this.twoEqualEvents()[0];
++        final Filter.Result first = this.filter.filter(e);
++        assertEquals(first, this.filter.filter(e));
++        assertEquals(1, this.groups.all().get(0).total());
++    }
++
++    @Test
++    void groupingDisabledIsNeutral() {
++        this.host.grouping = false;
++        final LogEvent[] events = this.twoEqualEvents();
++        this.filter.filter(events[0]);
++        assertEquals(Filter.Result.NEUTRAL, this.filter.filter(events[1]));
++    }
++
++    @Test
++    void summaryLines() {
++        final LogEvent[] events = new LogEvent[4];
++        for (int i = 0; i < 4; i++) {
++            events[i] = event("SwagCore", sameSite());
++        }
++        for (final LogEvent e : events) {
++            this.filter.filter(e);
++        }
++        final List<String> lines = this.filter.summaryLines();
++        assertEquals(1, lines.size(), lines.toString());
++        assertTrue(lines.get(0).contains("#E1 repeated 3 times"), lines.get(0));
++        assertTrue(this.filter.summaryLines().isEmpty());
++    }
++
++    @Test
++    void filterNeverLogsSynchronously() throws InterruptedException {
++        final List<String> direct = new CopyOnWriteArrayList<>();
++        final DiagnosticsOutput blocked = new DiagnosticsOutput(line -> {
++            direct.add(Thread.currentThread().getName());
++        });
++        try {
++            final ConsoleGroupingFilter f = new ConsoleGroupingFilter(this.host, new ErrorGroups(500), blocked);
++            f.filter(this.twoEqualEvents()[0]);
++            assertTrue(blocked.awaitIdle(5000));
++            assertTrue(!direct.isEmpty() && direct.stream().noneMatch(n -> n.equals(Thread.currentThread().getName())), direct.toString());
++        } finally {
++            blocked.shutdown();
++        }
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/ErrorFingerprintTest.java b/src/test/java/com/swag617/spaper/diagnostics/ErrorFingerprintTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8479962a621d8e16838c96de30ec8bd48d74e287
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/ErrorFingerprintTest.java
+@@ -0,0 +1,65 @@
++package com.swag617.spaper.diagnostics;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ErrorFingerprintTest {
++
++    private static IllegalStateException throwSite() {
++        return new IllegalStateException("boom");
++    }
++
++    private static StackTraceElement frame(final String cls, final int line) {
++        return new StackTraceElement(cls, "run", cls + ".java", line);
++    }
++
++    @Test
++    void sameThrowSiteSameFingerprint() {
++        final String[] prints = new String[2];
++        for (int i = 0; i < 2; i++) {
++            prints[i] = ErrorFingerprint.of(throwSite(), "SwagCore", ErrorFingerprint.DEFAULT_FRAMES);
++        }
++        assertEquals(prints[0], prints[1]);
++    }
++
++    @Test
++    void differentPluginDifferentFingerprint() {
++        final Throwable t = throwSite();
++        assertNotEquals(ErrorFingerprint.of(t, "A", 5), ErrorFingerprint.of(t, "B", 5));
++    }
++
++    @Test
++    void rootCauseIsUsed() {
++        final IllegalStateException inner = new IllegalStateException("x");
++        final RuntimeException outer = new RuntimeException("w", inner);
++        assertSame(inner, ErrorFingerprint.rootCause(outer));
++        assertTrue(ErrorFingerprint.of(outer, "A", 5).startsWith("java.lang.IllegalStateException"));
++    }
++
++    @Test
++    void selfReferencingCauseChainTerminates() {
++        final RuntimeException a = new RuntimeException("a");
++        final RuntimeException b = new RuntimeException("b", a);
++        a.initCause(b);
++        ErrorFingerprint.rootCause(b);
++        ErrorFingerprint.of(b, "A", 5);
++    }
++
++    @Test
++    void onlyTopFramesCount() {
++        final RuntimeException x = new RuntimeException();
++        final RuntimeException y = new RuntimeException();
++        final StackTraceElement[] base = {frame("a.A", 1), frame("a.B", 2), frame("a.C", 3), frame("a.D", 4), frame("a.E", 5)};
++        final StackTraceElement[] xs = java.util.Arrays.copyOf(base, 6);
++        final StackTraceElement[] ys = java.util.Arrays.copyOf(base, 6);
++        xs[5] = frame("x.Six", 6);
++        ys[5] = frame("y.Six", 6);
++        x.setStackTrace(xs);
++        y.setStackTrace(ys);
++        assertEquals(ErrorFingerprint.of(x, "A", 5), ErrorFingerprint.of(y, "A", 5));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/ErrorGroupsTest.java b/src/test/java/com/swag617/spaper/diagnostics/ErrorGroupsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f664daa52ea671bf9dd247bd0278057dff4ecbb
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/ErrorGroupsTest.java
+@@ -0,0 +1,61 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ErrorGroupsTest {
++
++    @Test
++    void firstThenRepeat() {
++        final ErrorGroups groups = new ErrorGroups(500);
++        final ErrorGroups.Occurrence first = groups.record("fp", "SwagCore", "java.lang.IllegalStateException", 1000L);
++        assertTrue(first.first());
++        assertEquals(1, first.group().id());
++        assertEquals("#E1", first.group().label());
++        final ErrorGroups.Occurrence second = groups.record("fp", "SwagCore", "java.lang.IllegalStateException", 2000L);
++        assertFalse(second.first());
++        assertSame(first.group(), second.group());
++        assertEquals(2, second.group().total());
++        assertEquals(1000L, second.group().firstSeenMillis());
++        assertEquals(1, second.group().takeSinceSummary());
++        assertEquals(0, second.group().takeSinceSummary());
++    }
++
++    @Test
++    void capLeavesNewErrorsUngrouped() {
++        final ErrorGroups groups = new ErrorGroups(2);
++        groups.record("a", "p", "E", 0L);
++        groups.record("b", "p", "E", 0L);
++        final ErrorGroups.Occurrence third = groups.record("c", "p", "E", 0L);
++        assertTrue(third.first());
++        assertNull(third.group());
++        assertEquals(2, groups.all().size());
++    }
++
++    @Test
++    void concurrentRecordsCountExactly() throws InterruptedException {
++        final ErrorGroups groups = new ErrorGroups(500);
++        final List<Thread> threads = new ArrayList<>();
++        for (int t = 0; t < 8; t++) {
++            final Thread thread = new Thread(() -> {
++                for (int i = 0; i < 10_000; i++) {
++                    groups.record("fp", "p", "E", 0L);
++                }
++            });
++            threads.add(thread);
++            thread.start();
++        }
++        for (final Thread thread : threads) {
++            thread.join();
++        }
++        assertEquals(1, groups.all().size());
++        assertEquals(80_000, groups.all().get(0).total());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/FakeHost.java b/src/test/java/com/swag617/spaper/diagnostics/FakeHost.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0ea3f8cbdf55fb145010666a4624ccebb7daefa
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/FakeHost.java
+@@ -0,0 +1,46 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++
++final class FakeHost implements DiagnosticsHost {
++    final List<PluginRef> plugins = new ArrayList<>();
++    final Map<String, String> knownIssues = new HashMap<>();
++    boolean grouping = true;
++    boolean blame = true;
++    boolean bootReport = true;
++    int interval = 5;
++
++    @Override
++    public List<PluginRef> plugins() {
++        return this.plugins;
++    }
++
++    @Override
++    public Optional<String> knownIssue(final String pluginName) {
++        return Optional.ofNullable(this.knownIssues.get(pluginName));
++    }
++
++    @Override
++    public boolean groupingEnabled() {
++        return this.grouping;
++    }
++
++    @Override
++    public int summaryIntervalMinutes() {
++        return this.interval;
++    }
++
++    @Override
++    public boolean blameEnabled() {
++        return this.blame;
++    }
++
++    @Override
++    public boolean bootReportEnabled() {
++        return this.bootReport;
++    }
++}

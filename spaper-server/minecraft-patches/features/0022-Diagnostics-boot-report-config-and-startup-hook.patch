@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:04:35 -0500
+Subject: [PATCH] Diagnostics: boot-report config and startup hook
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 3eb02c769877f597f2d81b0ab6922e6e4c4e1d6d..fb0d7c7553f573a4ae1ff1dce5ed642671e6e0af 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -146,6 +146,13 @@ public final class SPaperConfig {
+         diagnosticsBlameEnabled = getBoolean("diagnostics.plugin-blame.enabled", true);
+     }
+ 
++    // Diagnostics: after "Done", print a boot report card (OK / failed / degraded plugins).
++    public static boolean diagnosticsBootReportEnabled;
++
++    private static void diagnosticsBootReport() {
++        diagnosticsBootReportEnabled = getBoolean("diagnostics.boot-report.enabled", true);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index b9af266e69e80ca418edb59e0a78d9309cc3b8f6..3e161bb5e4d33fb5dc34b1050f36694961cce129 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1284,6 +1284,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             // tasks are default scheduled at -1 + delay, and first tick will tick at 1
+             final long actualDoneTimeMs = System.currentTimeMillis() - org.bukkit.craftbukkit.Main.BOOT_TIME.toEpochMilli(); // Paper - Improve startup message
+             LOGGER.info("Done ({})! For help, type \"help\"", String.format(java.util.Locale.ROOT, "%.3fs", actualDoneTimeMs / 1000.00D)); // Paper - Improve startup message
++            com.swag617.spaper.SPaperDiagnostics.onStartupComplete(); // SPaper - boot report card
+             org.spigotmc.WatchdogThread.tick();
+             // Paper end
+             org.spigotmc.WatchdogThread.hasStarted = true; // Paper
