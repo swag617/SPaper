@@ -290,10 +290,10 @@ index 0000000000000000000000000000000000000000..c82638b781fe28f515053dfacab8b044
 +}
 diff --git a/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java b/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d339fcac1a2ee87e32613fab0866cbc65afb8c2
+index 0000000000000000000000000000000000000000..6467f1a65c60c13273a77730a18752dbde928488
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,76 @@
 +package com.swag617.spaper.compat;
 +
 +import java.util.ArrayList;
@@ -329,7 +329,31 @@ index 0000000000000000000000000000000000000000..9d339fcac1a2ee87e32613fab0866cbc
 +                + "Brand-Name spoofed to \"papermc:paper\"/\"Paper\", and the API version string forced back to "
 +                + "the classic \"<mcVersion>-R0.1-SNAPSHOT\" shape) - if this issue is still flagged after that "
 +                + "mitigation, the plugin's bundled library may be reading version info some other way, or the "
-+                + "mitigation itself may need re-verifying against the installed ItemsAdder build."
++                + "mitigation itself may need re-verifying against the installed ItemsAdder build. "
++                + "On 26.2 specifically: even with the classic version string, FastNbt only recognizes 26.2 from "
++                + "1.4.22 onward - ItemsAdder 4.0.16 loads FastNbt 1.4.16 (table ends at 1.21.11) and fails to "
++                + "enable the same way it would on vanilla Paper 26.2. Update ItemsAdder to a build that ships "
++                + "FastNbt 1.4.22 or newer."
++        ),
++        new CompatKnownIssue(
++            "advancedchests-xseries-version-regex",
++            "AdvancedChests",
++            "Bundled XSeries can't parse 26.x server versions",
++            "AdvancedChests (confirmed on 45.2) bundles an XSeries copy whose XMaterial$Data parses "
++                + "Bukkit.getVersion() with the regex \"MC: \\d\\.(\\d+)\", which only matches 1.x versions. On "
++                + "any 26.x server - vanilla Paper included - the \"(MC: 26.x)\" suffix doesn't match, XMaterial's "
++                + "static init throws \"Failed to parse server version\", and the plugin fails to enable. Not "
++                + "something SPaper can shim without misreporting the Minecraft version; update AdvancedChests to "
++                + "a release with a newer XSeries."
++        ),
++        new CompatKnownIssue(
++            "inventoryrollbackplus-mcversion-table",
++            "InventoryRollbackPlus",
++            "Hardcoded version table doesn't include 26.2",
++            "InventoryRollbackPlus (confirmed on 1.8.3) maps the server version through a fixed MCVersion enum "
++                + "that ends at v26_1_2. On 26.2 the lookup returns null and onEnable NPEs on "
++                + "\"mcVersion.toBukkitVersion()\" - the same on vanilla Paper 26.2. Works on 1.21.11 and 26.1.2; "
++                + "update to a release that adds 26.2."
 +        )
 +    );
 +
