@@ -21,6 +21,8 @@ than a fork with hundreds of patches.
 - [x] Milestone 3: A second live version branch, Minecraft 26.1.2 (`26.1-rebase`)
 - [x] Milestone 4: Minecraft 26.2 branch (`26.2-rebase`)
 - [ ] Milestone 5: Minecraft 26.3 branch
+- [x] Stage 1: Diagnostics (exception grouping, plain-English plugin blame, boot report card;
+      see [Diagnostics](#diagnostics))
 
 SPaper is maintained as parallel version branches rather than one moving line: `main` is the
 frozen 1.21.11 baseline, and each newer Minecraft version gets its own `<version>-rebase` branch
@@ -85,6 +87,38 @@ builds can linger there.
 - Once running, `/spaper health` reports live TPS/MSPT/memory/entity counts in chat, and if
   [SwagAPI](https://github.com/swag617/SwagAPI) is installed, a live web dashboard is available
   at `/swagapi/spaperdashboard/` on whatever host/port SwagAPI's web service is configured for.
+
+## Diagnostics
+
+SPaper reads its own console so you don't have to scroll through walls of stack traces.
+
+- **Repeated errors are grouped on the live console.** The first time a distinct error happens
+  you get the full stack trace plus a tag like `[SPaper] Error #E3 (SomePlugin): first
+  occurrence`. Repeats are hidden from the console and summarized every few minutes
+  (`[SPaper] #E3 repeated 1,204 times in the last 5m`). `logs/latest.log` always keeps every
+  raw line, untouched.
+- **Plain-English blame.** Each new error gets a line like `[SPaper] Looks like SomePlugin
+  caused this (in Board.update).`, worked out from Paper's own messages and the plugin jars in
+  the stack trace. If it can't tell, it says so instead of guessing, and if the plugin matches
+  a `/spaper compatcheck` known issue, that's mentioned too.
+- **Boot report card.** Right after `Done`, a short summary of which plugins came up OK, which
+  failed to enable (and why), and which enabled but logged errors while starting.
+
+Commands (op by default): `/spaper errors` lists every distinct error since startup with its
+count, and `/spaper report` reprints the boot report.
+
+Each part can be switched off in `spaper.yml`:
+
+```yaml
+diagnostics:
+  exception-grouping:
+    enabled: true
+    summary-interval-minutes: 5
+  plugin-blame:
+    enabled: true
+  boot-report:
+    enabled: true
+```
 
 ## Publishing locally (for use in external plugin projects)
 
