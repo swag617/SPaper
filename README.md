@@ -18,7 +18,21 @@ than a fork with hundreds of patches.
       across all three patch trees (performance patches from Gale/Pufferfish, a
       `/spaper health` web dashboard, and a `/spaper compatcheck` pre-flight plugin
       compatibility checker)
-- [ ] Milestone 3: Rebase to Minecraft 26.1
+- [x] Milestone 3: A second live version branch, Minecraft 26.1.2 (`26.1-rebase`)
+- [x] Milestone 4: Minecraft 26.2 branch (`26.2-rebase`)
+- [ ] Milestone 5: Minecraft 26.3 branch
+
+SPaper is maintained as parallel version branches rather than one moving line: `main` is the
+frozen 1.21.11 baseline, and each newer Minecraft version gets its own `<version>-rebase` branch
+carrying the same patch stack, reconciled and verified separately.
+
+## Releases
+
+Ready-to-run server jars are published on the
+[GitHub Releases page](https://github.com/swag617/SPaper/releases), one tag per version branch
+and build (e.g. `v1.21.11-build.1`, `v26.2-build.1`). Each release lists its changelog and any
+known plugin-compatibility issues found during its production plugin test. Minecraft 26.1 and
+newer require Java 25 to run; 1.21.11 runs on Java 21+.
 
 See [`spaper.html`](https://swag617.github.io/spaper.html) for the full roadmap and real
 benchmark data (vanilla Paper comparison, methodology included), or browse the numbered patches
