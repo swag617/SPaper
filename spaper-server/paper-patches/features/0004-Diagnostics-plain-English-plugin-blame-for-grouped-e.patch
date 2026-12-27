@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:58:57 -0500
+Subject: [PATCH] Diagnostics: plain-English plugin blame for grouped errors
+
+Names the plugin that most likely caused each newly grouped error: Paper's own
+message or the plugin's logger first, then the first stack frame (root cause
+first) loaded by a plugin's class loader, otherwise 'server'. Says 'possibly'
+when the two disagree and appends the compatcheck known issue when one matches.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+index 5fcd1ef5c0cfc221ae0770a1943385992be7564c..07c790fec6ec6b3fccf3b4f0cd324f50e0fe086a 100644
+--- a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
++++ b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+@@ -78,7 +78,7 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
+ 
+     @Override
+     public boolean blameEnabled() {
+-        return false; // SPaper - enabled by the plugin-blame patch
++        return SPaperConfig.diagnosticsBlameEnabled;
+     }
+ 
+     @Override
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/Blame.java b/src/main/java/com/swag617/spaper/diagnostics/Blame.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..89a5cd3ed6ed3b3d40f09465a4d5b5f49c103f41
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/Blame.java
+@@ -0,0 +1,27 @@
++package com.swag617.spaper.diagnostics;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Which plugin an error is attributed to, and how sure we are.
++ *
++ * @param plugin  the plugin name, or {@code "server"} when {@link Confidence#NONE}
++ * @param context a short human hint (e.g. {@code in Board.update}), or null
++ */
++@DefaultQualifier(NonNull.class)
++public record Blame(String plugin, Confidence confidence, @Nullable String context) {
++    public static final String SERVER = "server";
++
++    public enum Confidence {
++        /** Paper's own message or the plugin's own logger names it. */
++        CERTAIN,
++        /** Only the stack trace points at the plugin's jar. */
++        LIKELY,
++        /** The message and the stack trace name different plugins. */
++        POSSIBLE,
++        /** No plugin evidence at all. */
++        NONE
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java b/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
+index 135cf2a4231b03bd9ff4a80ec0428646e7095c3a..d4d3efb358d0f90fd5032469b44d9bf9acd7993f 100644
+--- a/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
++++ b/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
+@@ -59,7 +59,12 @@ public final class ConsoleGroupingFilter extends AbstractFilter {
+         if (!this.host.groupingEnabled()) {
+             return Result.NEUTRAL;
+         }
+-        final String plugin = this.pluginFor(event);
++        final List<PluginRef> plugins = this.host.plugins();
++        final boolean blameEnabled = this.host.blameEnabled();
++        final Blame blame = blameEnabled
++            ? PluginBlame.blame(event.getLoggerName(), event.getMessage() == null ? null : event.getMessage().getFormattedMessage(), thrown, plugins)
++            : loggerNameBlame(event.getLoggerName(), plugins);
++        final String plugin = blame.plugin();
+         final String fingerprint = ErrorFingerprint.of(thrown, plugin, ErrorFingerprint.DEFAULT_FRAMES);
+         final String type = ErrorFingerprint.rootCause(thrown).getClass().getName();
+         final ErrorGroups.Occurrence occurrence = this.groups.record(fingerprint, plugin, type, event.getTimeMillis());
+@@ -71,19 +76,21 @@ public final class ConsoleGroupingFilter extends AbstractFilter {
+             this.out.emit("[SPaper] Error " + group.label() + " (" + plugin + "): first occurrence, repeats will be summarized every "
+                 + this.host.summaryIntervalMinutes() + "m. Full traces always go to logs/latest.log.");
+         }
++        if (blameEnabled) {
++            this.out.emit(PluginBlame.describe(blame, this.host.knownIssue(plugin)));
++        }
+         return Result.NEUTRAL;
+     }
+ 
+-    private String pluginFor(final LogEvent event) {
+-        final String loggerName = event.getLoggerName();
++    private static Blame loggerNameBlame(final @Nullable String loggerName, final List<PluginRef> plugins) {
+         if (loggerName != null) {
+-            for (final PluginRef plugin : this.host.plugins()) {
++            for (final PluginRef plugin : plugins) {
+                 if (plugin.name().equals(loggerName)) {
+-                    return plugin.name();
++                    return new Blame(plugin.name(), Blame.Confidence.CERTAIN, null);
+                 }
+             }
+         }
+-        return "server";
++        return new Blame(Blame.SERVER, Blame.Confidence.NONE, null);
+     }
+ 
+     /** One line per group that repeated since the last call; empty when nothing did. */
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java b/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..58ecaac020f1cb7a59b336816a036a562c091e24
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java
+@@ -0,0 +1,123 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Optional;
++import java.util.Set;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Works out which plugin caused a logged error, in plain English. Evidence, best
++ * first: the plugin's own logger or a Paper message that names the plugin; then the
++ * first stack frame (root-most cause first) loaded by a plugin's class loader. A
++ * name is only ever accepted if it is an installed plugin, and with no evidence the
++ * answer is "server" - never a guess.
++ */
++@DefaultQualifier(NonNull.class)
++public final class PluginBlame {
++    private static final List<Pattern> MESSAGE_PATTERNS = List.of(
++        Pattern.compile("Could not pass event \\S+ to (\\S+)"),
++        Pattern.compile("while (?:enabling|disabling) (\\S+)"),
++        Pattern.compile("Task #\\d+ for (\\S+)"),
++        Pattern.compile("Plugin (\\S+) v\\S* generated an exception")
++    );
++
++    private PluginBlame() {
++    }
++
++    public static Blame blame(final @Nullable String loggerName, final @Nullable String message, final @Nullable Throwable throwable, final List<PluginRef> plugins) {
++        final String named = namedPlugin(loggerName, message, plugins);
++        final @Nullable PluginFrame frame = throwable == null ? null : firstPluginFrame(throwable, plugins);
++        if (named != null) {
++            if (frame == null) {
++                return new Blame(named, Blame.Confidence.CERTAIN, null);
++            }
++            if (frame.plugin().equals(named)) {
++                return new Blame(named, Blame.Confidence.CERTAIN, frame.context());
++            }
++            return new Blame(named, Blame.Confidence.POSSIBLE, "trace points at " + frame.plugin() + ", " + frame.context());
++        }
++        if (frame != null) {
++            return new Blame(frame.plugin(), Blame.Confidence.LIKELY, frame.context());
++        }
++        return new Blame(Blame.SERVER, Blame.Confidence.NONE, null);
++    }
++
++    public static String describe(final Blame blame, final Optional<String> knownIssue) {
++        final StringBuilder line = new StringBuilder("[SPaper] ");
++        switch (blame.confidence()) {
++            case NONE -> {
++                return line.append("No plugin found in this trace; likely a server or vanilla error.").toString();
++            }
++            case POSSIBLE -> line.append("Possibly caused by ").append(blame.plugin());
++            default -> line.append("Looks like ").append(blame.plugin()).append(" caused this");
++        }
++        if (blame.context() != null) {
++            line.append(" (").append(blame.context()).append(')');
++        }
++        line.append('.');
++        knownIssue.ifPresent(issue -> line.append(" Known issue: ").append(issue).append(" (run /spaper compatcheck for details)"));
++        return line.toString();
++    }
++
++    private static @Nullable String namedPlugin(final @Nullable String loggerName, final @Nullable String message, final List<PluginRef> plugins) {
++        if (loggerName != null && installed(loggerName, plugins)) {
++            return loggerName;
++        }
++        if (message != null) {
++            for (final Pattern pattern : MESSAGE_PATTERNS) {
++                final Matcher matcher = pattern.matcher(message);
++                if (matcher.find() && installed(matcher.group(1), plugins)) {
++                    return matcher.group(1);
++                }
++            }
++        }
++        return null;
++    }
++
++    private static boolean installed(final String name, final List<PluginRef> plugins) {
++        for (final PluginRef plugin : plugins) {
++            if (plugin.name().equals(name)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private record PluginFrame(String plugin, String context) {
++    }
++
++    private static @Nullable PluginFrame firstPluginFrame(final Throwable throwable, final List<PluginRef> plugins) {
++        final List<Throwable> chain = new ArrayList<>();
++        final Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
++        for (Throwable t = throwable; t != null && seen.add(t); t = t.getCause()) {
++            chain.add(t);
++        }
++        Collections.reverse(chain); // root-most cause first
++        for (final Throwable t : chain) {
++            for (final StackTraceElement frame : t.getStackTrace()) {
++                final String loader = frame.getClassLoaderName();
++                if (loader == null) {
++                    continue;
++                }
++                for (final PluginRef plugin : plugins) {
++                    if (loader.equals(plugin.classLoaderName())) {
++                        return new PluginFrame(plugin.name(), "in " + simpleName(frame.getClassName()) + "." + frame.getMethodName());
++                    }
++                }
++            }
++        }
++        return null;
++    }
++
++    private static String simpleName(final String className) {
++        final int dot = className.lastIndexOf('.');
++        return dot < 0 ? className : className.substring(dot + 1);
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java b/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
+index a398167521925a2d4c961a1cb9d840791f8cfc49..04ddae50612062059db8d39c3bcdd8af4f64df65 100644
+--- a/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
++++ b/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
+@@ -108,6 +108,34 @@ class ConsoleGroupingFilterTest {
+         assertTrue(this.filter.summaryLines().isEmpty());
+     }
+ 
++    private static LogEvent serverEvent(final String message, final Throwable thrown) {
++        return Log4jLogEvent.newBuilder()
++            .setLoggerName("")
++            .setLevel(Level.ERROR)
++            .setMessage(new SimpleMessage(message))
++            .setThrown(thrown)
++            .build();
++    }
++
++    @Test
++    void blameLineFollowsTag() throws InterruptedException {
++        this.host.knownIssues.put("SwagCore", "Old FastBoard");
++        this.filter.filter(serverEvent("Task #3 for SwagCore v1.0.47 generated an exception", sameSite()));
++        assertTrue(this.out.awaitIdle(5000));
++        assertTrue(this.sink.stream().anyMatch(l -> l.contains("#E1 (SwagCore)")), this.sink.toString());
++        assertTrue(this.sink.stream().anyMatch(l -> l.startsWith("[SPaper] Looks like SwagCore caused this") && l.contains("Known issue: Old FastBoard")),
++            this.sink.toString());
++    }
++
++    @Test
++    void blameDisabledUsesLoggerNameOnly() throws InterruptedException {
++        this.host.blame = false;
++        this.filter.filter(serverEvent("Task #3 for SwagCore v1.0.47 generated an exception", sameSite()));
++        assertTrue(this.out.awaitIdle(5000));
++        assertTrue(this.sink.stream().anyMatch(l -> l.contains("#E1 (server)")), this.sink.toString());
++        assertTrue(this.sink.stream().noneMatch(l -> l.contains("Looks like")), this.sink.toString());
++    }
++
+     @Test
+     void filterNeverLogsSynchronously() throws InterruptedException {
+         final List<String> direct = new CopyOnWriteArrayList<>();
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/PluginBlameTest.java b/src/test/java/com/swag617/spaper/diagnostics/PluginBlameTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dd8980774bbab084895f874040a75dfa2d11e3d
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/PluginBlameTest.java
+@@ -0,0 +1,127 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class PluginBlameTest {
++
++    private static final List<PluginRef> PLUGINS = List.of(
++        new PluginRef("SwagCore", "1.0.47", "SwagCore-1.0.47.jar", "com.SwagDev.SwagCore", true),
++        new PluginRef("ItemsAdder", "4.0.16", "ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main", false),
++        new PluginRef("SMCConverter", "0.1.8-dev-03", "SMCConverter.jar", "me.smc.converter", true)
++    );
++
++    private static StackTraceElement jdk(final String cls, final String method) {
++        return new StackTraceElement(null, "java.base", "25", cls, method, null, 10);
++    }
++
++    private static StackTraceElement plugin(final String loader, final String cls, final String method) {
++        return new StackTraceElement(loader, null, null, cls, method, null, 42);
++    }
++
++    private static Throwable withFrames(final StackTraceElement... frames) {
++        final RuntimeException e = new RuntimeException("boom");
++        e.setStackTrace(frames);
++        return e;
++    }
++
++    @Test
++    void loggerNameIsCertain() {
++        final Blame blame = PluginBlame.blame("SwagCore", "Something broke", withFrames(jdk("java.lang.Thread", "run")), PLUGINS);
++        assertEquals("SwagCore", blame.plugin());
++        assertEquals(Blame.Confidence.CERTAIN, blame.confidence());
++    }
++
++    @Test
++    void paperMessagesAreCertain() {
++        final Throwable t = withFrames(jdk("java.lang.Thread", "run"));
++        assertEquals("SwagCore", PluginBlame.blame("", "Could not pass event PlayerJoinEvent to SwagCore v1.0.47", t, PLUGINS).plugin());
++        assertEquals("ItemsAdder", PluginBlame.blame("", "Error occurred while enabling ItemsAdder v4.0.16 (Is it up to date?)", t, PLUGINS).plugin());
++        final Blame task = PluginBlame.blame("", "Task #144 for SMCConverter v0.1.8-dev-03 generated an exception", t, PLUGINS);
++        assertEquals("SMCConverter", task.plugin());
++        assertEquals(Blame.Confidence.CERTAIN, task.confidence());
++    }
++
++    @Test
++    void messageNamingUnknownPluginIsIgnored() {
++        final Blame blame = PluginBlame.blame("", "Could not pass event X to NotInstalled v1.0", withFrames(jdk("java.lang.Thread", "run")), PLUGINS);
++        assertEquals("server", blame.plugin());
++        assertEquals(Blame.Confidence.NONE, blame.confidence());
++    }
++
++    @Test
++    void jarFrameIsLikely() {
++        final Throwable t = withFrames(
++            jdk("java.util.HashMap", "get"),
++            plugin("ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main.Loader", "loadPack"),
++            jdk("java.lang.Thread", "run"));
++        final Blame blame = PluginBlame.blame("", "Unexpected error", t, PLUGINS);
++        assertEquals("ItemsAdder", blame.plugin());
++        assertEquals(Blame.Confidence.LIKELY, blame.confidence());
++        assertTrue(blame.context() != null && blame.context().contains("Loader.loadPack"), String.valueOf(blame.context()));
++    }
++
++    @Test
++    void rootCauseFramesAreCheckedFirst() {
++        final RuntimeException inner = new RuntimeException("inner");
++        inner.setStackTrace(new StackTraceElement[] {plugin("SwagCore-1.0.47.jar", "com.SwagDev.SwagCore.Board", "update")});
++        final RuntimeException outer = new RuntimeException("outer", inner);
++        outer.setStackTrace(new StackTraceElement[] {plugin("ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main.X", "y")});
++        assertEquals("SwagCore", PluginBlame.blame("", "Unexpected error", outer, PLUGINS).plugin());
++    }
++
++    @Test
++    void topMostPluginFrameWins() {
++        final Throwable t = withFrames(
++            plugin("SwagCore-1.0.47.jar", "com.SwagDev.SwagCore.Board", "update"),
++            plugin("ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main.Api", "call"));
++        assertEquals("SwagCore", PluginBlame.blame("", "Unexpected error", t, PLUGINS).plugin());
++    }
++
++    @Test
++    void disagreementIsPossible() {
++        final Throwable t = withFrames(plugin("ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main.Api", "call"));
++        final Blame blame = PluginBlame.blame("", "Task #3 for SMCConverter v0.1.8-dev-03 generated an exception", t, PLUGINS);
++        assertEquals("SMCConverter", blame.plugin());
++        assertEquals(Blame.Confidence.POSSIBLE, blame.confidence());
++        assertTrue(blame.context() != null && blame.context().contains("ItemsAdder"), String.valueOf(blame.context()));
++    }
++
++    @Test
++    void unknownIsServer() {
++        final Blame blame = PluginBlame.blame("net.minecraft.server.MinecraftServer", "Ticking entity", withFrames(jdk("java.lang.Thread", "run")), PLUGINS);
++        assertEquals("server", blame.plugin());
++        assertEquals(Blame.Confidence.NONE, blame.confidence());
++    }
++
++    @Test
++    void noThrowableUsesMessageOnly() {
++        final Blame blame = PluginBlame.blame("", "Error occurred while enabling ItemsAdder v4.0.16 (Is it up to date?)", null, PLUGINS);
++        assertEquals("ItemsAdder", blame.plugin());
++    }
++
++    @Test
++    void describeWithKnownIssue() {
++        final Blame likely = new Blame("ItemsAdder", Blame.Confidence.LIKELY, null);
++        assertEquals("[SPaper] Looks like ItemsAdder caused this. Known issue: Bundled FastNbt is too old (run /spaper compatcheck for details)",
++            PluginBlame.describe(likely, Optional.of("Bundled FastNbt is too old")));
++    }
++
++    @Test
++    void describeWithContext() {
++        final Blame likely = new Blame("SwagCore", Blame.Confidence.CERTAIN, "in Board.update");
++        assertEquals("[SPaper] Looks like SwagCore caused this (in Board.update).", PluginBlame.describe(likely, Optional.empty()));
++    }
++
++    @Test
++    void describeNoneAndPossible() {
++        assertEquals("[SPaper] No plugin found in this trace; likely a server or vanilla error.",
++            PluginBlame.describe(new Blame("server", Blame.Confidence.NONE, null), Optional.empty()));
++        assertTrue(PluginBlame.describe(new Blame("SMCConverter", Blame.Confidence.POSSIBLE, "trace points at ItemsAdder"), Optional.empty())
++            .startsWith("[SPaper] Possibly caused by SMCConverter"));
++    }
++}
