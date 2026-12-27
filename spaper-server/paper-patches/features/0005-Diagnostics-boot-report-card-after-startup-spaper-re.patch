@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:04:35 -0500
+Subject: [PATCH] Diagnostics: boot report card after startup (/spaper report)
+
+Right after 'Done', prints which plugins came up OK, which failed to enable
+(with the root exception and any compatcheck known issue) and which enabled but
+logged errors during startup (naming the failed plugin they depend on when the
+error text points into its package). /spaper report reprints it.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+index 07c790fec6ec6b3fccf3b4f0cd324f50e0fe086a..44ab9b519b72f71ee22d0e6d1ac2628a431db792 100644
+--- a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
++++ b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+@@ -23,6 +23,8 @@ import org.checkerframework.framework.qual.DefaultQualifier;
+ public final class SPaperDiagnostics implements DiagnosticsHost {
+     private static final long PLUGIN_CACHE_MILLIS = 2000L;
+ 
++    private static volatile SPaperDiagnostics instance;
++
+     private volatile List<PluginRef> cachedPlugins = List.of();
+     private volatile long cachedAt;
+ 
+@@ -32,12 +34,29 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
+     /** Called once, at the start of plugin loading. */
+     public static void install() {
+         try {
+-            Diagnostics.install(new SPaperDiagnostics());
++            final SPaperDiagnostics host = new SPaperDiagnostics();
++            Diagnostics.install(host);
++            instance = host;
+         } catch (final RuntimeException | LinkageError e) {
+             org.apache.logging.log4j.LogManager.getLogger("SPaper").warn("[SPaper] Diagnostics failed to start; console output is unchanged", e);
+         }
+     }
+ 
++    /** Called once, right after the "Done" line. */
++    public static void onStartupComplete() {
++        final SPaperDiagnostics host = instance;
++        final Diagnostics diagnostics = Diagnostics.current();
++        if (host == null || diagnostics == null) {
++            return;
++        }
++        try {
++            host.cachedAt = 0L; // enabled flags changed during startup; never report from a stale snapshot
++            diagnostics.onStartupComplete();
++        } catch (final RuntimeException e) {
++            org.apache.logging.log4j.LogManager.getLogger("SPaper").warn("[SPaper] Boot report failed", e);
++        }
++    }
++
+     @Override
+     public List<PluginRef> plugins() {
+         final long now = System.currentTimeMillis();
+@@ -83,6 +102,6 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
+ 
+     @Override
+     public boolean bootReportEnabled() {
+-        return false; // SPaper - enabled by the boot-report patch
++        return SPaperConfig.diagnosticsBootReportEnabled;
+     }
+ }
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 4e1a1f2a7b13b9223fd973ca6ef9a8ab4a63a0d5..00b9302d645453e96dfcb645fd615a8553cf2cf1 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -5,6 +5,7 @@ import com.swag617.spaper.compat.CompatFinding;
+ import com.swag617.spaper.compat.CompatKnownIssue;
+ import com.swag617.spaper.compat.CompatPluginReport;
+ import com.swag617.spaper.compat.CompatScanner;
++import com.swag617.spaper.diagnostics.BootReport;
+ import com.swag617.spaper.diagnostics.Diagnostics;
+ import com.swag617.spaper.diagnostics.ErrorGroup;
+ import com.swag617.spaper.monitoring.SPaperHealthSnapshot;
+@@ -51,13 +52,14 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors");
++        this.usageMessage = "/spaper health|compatcheck|errors|report";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".compatcheck", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".errors", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".report", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -87,6 +89,9 @@ public final class SPaperCommand extends Command {
+             if ("errors".startsWith(partial)) {
+                 completions.add("errors");
+             }
++            if ("report".startsWith(partial)) {
++                completions.add("report");
++            }
+             return completions;
+         }
+         return Collections.emptyList();
+@@ -124,6 +129,13 @@ public final class SPaperCommand extends Command {
+             return this.executeErrors(sender);
+         }
+ 
++        if (args[0].equalsIgnoreCase("report")) {
++            if (!testPermission(sender, BASE_PERM + ".report")) {
++                return true;
++            }
++            return this.executeReport(sender);
++        }
++
+         sender.sendMessage(text("Usage: " + this.usageMessage, RED));
+         return false;
+     }
+@@ -152,6 +164,21 @@ public final class SPaperCommand extends Command {
+         return true;
+     }
+ 
++    private boolean executeReport(final CommandSender sender) {
++        final Diagnostics diagnostics = Diagnostics.current();
++        final BootReport report = diagnostics == null ? null : diagnostics.lastReport();
++        if (report == null) {
++            sender.sendMessage(text("Boot report not available yet.", RED));
++            return true;
++        }
++        for (final String line : report.render()) {
++            final String body = line.startsWith("[SPaper] ") ? line.substring("[SPaper] ".length()) : line;
++            final boolean bad = body.contains("FAILED") || body.contains("DEGRADED");
++            sender.sendMessage(text(body, body.startsWith("Boot report") ? GOLD : bad ? (body.contains("FAILED") ? RED : YELLOW) : GRAY));
++        }
++        return true;
++    }
++
+     private boolean executeHealth(final CommandSender sender) {
+         if (!SPaperConfig.healthCommandEnabled) {
+             sender.sendMessage(text("SPaper health monitoring is disabled (health.command-enabled in spaper.yml).", RED));
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/BootReport.java b/src/main/java/com/swag617/spaper/diagnostics/BootReport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa6c6cda67b8f0dca5cd6233387cdcd56986be37
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/BootReport.java
+@@ -0,0 +1,98 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import java.util.function.Function;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * The after-startup summary: which plugins came up fine, which failed to enable
++ * (and why), and which enabled but logged errors while starting (and, when it can
++ * tell, which failed plugin they depend on).
++ */
++@DefaultQualifier(NonNull.class)
++public record BootReport(List<PluginRef> ok, List<Line> failed, List<Line> degraded) {
++    private static final int MAX_MESSAGE = 100;
++
++    public record Line(PluginRef plugin, String reason) {
++    }
++
++    public static BootReport build(final List<PluginRef> plugins, final StartupErrors errors, final Function<String, Optional<String>> knownIssue) {
++        final List<PluginRef> ok = new ArrayList<>();
++        final List<Line> failed = new ArrayList<>();
++        final List<PluginRef> failedPlugins = new ArrayList<>();
++        for (final PluginRef plugin : plugins) {
++            if (!plugin.enabled()) {
++                failedPlugins.add(plugin);
++                String reason = failureReason(errors.forPlugin(plugin.name()));
++                final Optional<String> issue = knownIssue.apply(plugin.name());
++                if (issue.isPresent()) {
++                    reason += ". Known issue: " + issue.get();
++                }
++                failed.add(new Line(plugin, reason));
++            }
++        }
++        final List<Line> degraded = new ArrayList<>();
++        for (final PluginRef plugin : plugins) {
++            if (!plugin.enabled()) {
++                continue;
++            }
++            final List<StartupErrors.Entry> entries = errors.forPlugin(plugin.name());
++            if (entries.isEmpty()) {
++                ok.add(plugin);
++                continue;
++            }
++            degraded.add(new Line(plugin, degradedReason(entries, errors.count(plugin.name()), failedPlugins)));
++        }
++        return new BootReport(List.copyOf(ok), List.copyOf(failed), List.copyOf(degraded));
++    }
++
++    private static String failureReason(final List<StartupErrors.Entry> entries) {
++        for (final StartupErrors.Entry entry : entries) {
++            if (entry.enableFailure() && entry.throwableSummary() != null) {
++                final String summary = entry.throwableSummary();
++                final int colon = summary.indexOf(':');
++                return (colon < 0 ? summary : summary.substring(0, colon)) + " during enable";
++            }
++        }
++        if (!entries.isEmpty()) {
++            return "failed to enable, first error: " + truncate(entries.get(0).message());
++        }
++        return "disabled itself during startup";
++    }
++
++    private static String degradedReason(final List<StartupErrors.Entry> entries, final int count, final List<PluginRef> failedPlugins) {
++        for (final StartupErrors.Entry entry : entries) {
++            final String text = entry.message() + (entry.throwableSummary() == null ? "" : "\n" + entry.throwableSummary());
++            final Optional<String> dependency = DependencyGuess.failedDependency(text, failedPlugins);
++            if (dependency.isPresent()) {
++                return "depends on " + dependency.get() + ", which failed";
++            }
++        }
++        return count + (count == 1 ? " error" : " errors") + " during startup, first: " + truncate(entries.get(0).message());
++    }
++
++    private static String truncate(final String message) {
++        final String oneLine = message.replace('\n', ' ').strip();
++        return oneLine.length() <= MAX_MESSAGE ? oneLine : oneLine.substring(0, MAX_MESSAGE) + "...";
++    }
++
++    public List<String> render() {
++        final int total = this.ok.size() + this.failed.size() + this.degraded.size();
++        if (this.failed.isEmpty() && this.degraded.isEmpty()) {
++            return List.of("[SPaper] Boot report: all " + total + " plugins OK");
++        }
++        final List<String> lines = new ArrayList<>();
++        lines.add("[SPaper] Boot report: " + this.ok.size() + " OK, " + this.failed.size() + " failed, " + this.degraded.size() + " degraded");
++        for (final Line line : this.failed) {
++            lines.add("[SPaper]   FAILED   " + line.plugin().name() + " " + line.plugin().version() + ": " + line.reason());
++        }
++        for (final Line line : this.degraded) {
++            lines.add("[SPaper]   DEGRADED " + line.plugin().name() + " " + line.plugin().version() + ": " + line.reason());
++        }
++        lines.add("[SPaper] Full traces are in logs/latest.log. /spaper errors lists grouped errors.");
++        return lines;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java b/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
+index d4d3efb358d0f90fd5032469b44d9bf9acd7993f..82a96bde55e3a26f5c42cc30108f02f3613a782d 100644
+--- a/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
++++ b/src/main/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilter.java
+@@ -3,6 +3,8 @@ package com.swag617.spaper.diagnostics;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Locale;
++import java.util.regex.Pattern;
++import org.apache.logging.log4j.Level;
+ import org.apache.logging.log4j.core.LogEvent;
+ import org.apache.logging.log4j.core.filter.AbstractFilter;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+@@ -27,6 +29,12 @@ public final class ConsoleGroupingFilter extends AbstractFilter {
+     private @Nullable Throwable lastThrown;
+     private Result lastResult = Result.NEUTRAL;
+ 
++    private static final Pattern ENABLE_FAILURE = Pattern.compile("Error occurred (?:\\(in the plugin loader\\) )?while enabling ");
++    private final StartupErrors startupErrors = new StartupErrors();
++    private volatile boolean recordingStartup = true;
++    private final Object startupLock = new Object();
++    private @Nullable LogEvent lastStartupEvent;
++
+     public ConsoleGroupingFilter(final DiagnosticsHost host, final ErrorGroups groups, final DiagnosticsOutput out) {
+         super(Result.NEUTRAL, Result.DENY);
+         this.host = host;
+@@ -36,6 +44,9 @@ public final class ConsoleGroupingFilter extends AbstractFilter {
+ 
+     @Override
+     public Result filter(final LogEvent event) {
++        if (this.recordingStartup && event.getLevel().isMoreSpecificThan(Level.ERROR)) {
++            this.recordStartup(event);
++        }
+         final Throwable thrown = event.getThrown();
+         if (thrown == null) {
+             return Result.NEUTRAL;
+@@ -82,6 +93,33 @@ public final class ConsoleGroupingFilter extends AbstractFilter {
+         return Result.NEUTRAL;
+     }
+ 
++    private void recordStartup(final LogEvent event) {
++        try {
++            synchronized (this.startupLock) {
++                if (event == this.lastStartupEvent) {
++                    return; // same event, second console appender
++                }
++                this.lastStartupEvent = event;
++            }
++            final String message = event.getMessage() == null ? "" : event.getMessage().getFormattedMessage();
++            final Blame blame = PluginBlame.blame(event.getLoggerName(), message, event.getThrown(), this.host.plugins());
++            this.startupErrors.record(blame.plugin(), message, event.getThrown(), ENABLE_FAILURE.matcher(message).find());
++        } catch (final RuntimeException ignored) {
++            // diagnostics must never cost a log line
++        }
++    }
++
++    public StartupErrors startupErrors() {
++        return this.startupErrors;
++    }
++
++    public void stopStartupRecording() {
++        this.recordingStartup = false;
++        synchronized (this.startupLock) {
++            this.lastStartupEvent = null;
++        }
++    }
++
+     private static Blame loggerNameBlame(final @Nullable String loggerName, final List<PluginRef> plugins) {
+         if (loggerName != null) {
+             for (final PluginRef plugin : plugins) {
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/DependencyGuess.java b/src/main/java/com/swag617/spaper/diagnostics/DependencyGuess.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..03d26aad2277e60728b45aa4761a22015a722d2b
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/DependencyGuess.java
+@@ -0,0 +1,53 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Optional;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Spots "this plugin is broken because a plugin it uses failed": looks for class
++ * names in an error's text that belong to a failed plugin's package. A match needs
++ * at least three shared leading package segments (or the whole package, if it is
++ * shorter, but never fewer than two), so two plugins by the same author
++ * ({@code com.author.A} vs {@code com.author.B}) don't get linked by mistake.
++ */
++@DefaultQualifier(NonNull.class)
++public final class DependencyGuess {
++    private static final Pattern CLASS_NAME = Pattern.compile("[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+");
++
++    private DependencyGuess() {
++    }
++
++    public static Optional<String> failedDependency(final String text, final List<PluginRef> failed) {
++        final String dotted = text.replace('/', '.');
++        String best = null;
++        int bestShared = 0;
++        final Matcher matcher = CLASS_NAME.matcher(dotted);
++        while (matcher.find()) {
++            final String[] segments = matcher.group().split("\\.");
++            for (final PluginRef plugin : failed) {
++                final String mainPackage = plugin.mainPackage();
++                if (mainPackage == null) {
++                    continue;
++                }
++                final String[] pkg = mainPackage.split("\\.");
++                final int required = Math.min(3, pkg.length);
++                if (required < 2) {
++                    continue;
++                }
++                int shared = 0;
++                while (shared < pkg.length && shared < segments.length - 1 && pkg[shared].equals(segments[shared])) {
++                    shared++;
++                }
++                if (shared >= required && shared > bestShared) {
++                    best = plugin.name();
++                    bestShared = shared;
++                }
++            }
++        }
++        return Optional.ofNullable(best);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java b/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java
+index a5b4d1b4415bad889f97d32ba4995e6b42c9b259..2048f4bcee9cfa33e1e446c8e38abfafcb10973e 100644
+--- a/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java
++++ b/src/main/java/com/swag617/spaper/diagnostics/Diagnostics.java
+@@ -28,6 +28,7 @@ public final class Diagnostics {
+     private final ErrorGroups groups;
+     private final DiagnosticsOutput out;
+     private final ConsoleGroupingFilter filter;
++    private volatile @Nullable BootReport lastReport;
+ 
+     private Diagnostics(final DiagnosticsHost host) {
+         this.host = host;
+@@ -60,6 +61,23 @@ public final class Diagnostics {
+         return current;
+     }
+ 
++    /**
++     * Called once when the server has finished starting: stops attributing errors to
++     * startup, builds the boot report and prints it (when enabled).
++     */
++    public void onStartupComplete() {
++        this.filter.stopStartupRecording();
++        final BootReport report = BootReport.build(this.host.plugins(), this.filter.startupErrors(), this.host::knownIssue);
++        this.lastReport = report;
++        if (this.host.bootReportEnabled()) {
++            this.out.emitAll(report.render());
++        }
++    }
++
++    public @Nullable BootReport lastReport() {
++        return this.lastReport;
++    }
++
+     public ErrorGroups groups() {
+         return this.groups;
+     }
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/StartupErrors.java b/src/main/java/com/swag617/spaper/diagnostics/StartupErrors.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9592ba076f1b2bd5d5f1f0e2e52af5fa3d71eef3
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/diagnostics/StartupErrors.java
+@@ -0,0 +1,70 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Errors attributed to each plugin while the server was starting up. Thread-safe. */
++@DefaultQualifier(NonNull.class)
++public final class StartupErrors {
++    private static final int KEEP_PER_PLUGIN = 5;
++
++    /**
++     * @param throwableSummary root cause as {@code SimpleName: message}, or null
++     */
++    public record Entry(String message, @Nullable String throwableSummary, boolean enableFailure) {
++    }
++
++    private static final class PerPlugin {
++        final List<Entry> kept = new ArrayList<>();
++        int count;
++    }
++
++    private final Map<String, PerPlugin> byPlugin = new ConcurrentHashMap<>();
++
++    public void record(final String plugin, final String message, final @Nullable Throwable throwable, final boolean enableFailure) {
++        if (Blame.SERVER.equals(plugin)) {
++            return;
++        }
++        final PerPlugin per = this.byPlugin.computeIfAbsent(plugin, k -> new PerPlugin());
++        synchronized (per) {
++            per.count++;
++            if (per.kept.size() < KEEP_PER_PLUGIN) {
++                per.kept.add(new Entry(message, summarize(throwable), enableFailure));
++            }
++        }
++    }
++
++    public List<Entry> forPlugin(final String plugin) {
++        final PerPlugin per = this.byPlugin.get(plugin);
++        if (per == null) {
++            return List.of();
++        }
++        synchronized (per) {
++            return List.copyOf(per.kept);
++        }
++    }
++
++    public int count(final String plugin) {
++        final PerPlugin per = this.byPlugin.get(plugin);
++        if (per == null) {
++            return 0;
++        }
++        synchronized (per) {
++            return per.count;
++        }
++    }
++
++    private static @Nullable String summarize(final @Nullable Throwable throwable) {
++        if (throwable == null) {
++            return null;
++        }
++        final Throwable root = ErrorFingerprint.rootCause(throwable);
++        final String name = root.getClass().getSimpleName();
++        return root.getMessage() == null ? name : name + ": " + root.getMessage();
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/BootReportTest.java b/src/test/java/com/swag617/spaper/diagnostics/BootReportTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a421e8c11a9610b3fbca6fcc63fce28c4ffe96c
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/BootReportTest.java
+@@ -0,0 +1,67 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Optional;
++import java.util.function.Function;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BootReportTest {
++    private static final PluginRef SWAGCORE = new PluginRef("SwagCore", "1.0.47", "SwagCore.jar", "com.SwagDev.SwagCore", true);
++    private static final PluginRef ITEMSADDER = new PluginRef("ItemsAdder", "4.0.16", "ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main", false);
++    private static final PluginRef SWAGCLAIMS = new PluginRef("SwagClaims", "1.0.0", "SwagClaims.jar", "com.SwagDev.SwagClaims", true);
++    private static final PluginRef QUIET = new PluginRef("Quiet", "2.0", "Quiet.jar", "org.quiet.plugin", false);
++    private static final Function<String, Optional<String>> KNOWN =
++        name -> name.equals("ItemsAdder") ? Optional.of("Bundled FastNbt is too old") : Optional.empty();
++
++    private static BootReport sample() {
++        final StartupErrors errors = new StartupErrors();
++        final NullPointerException npe = new NullPointerException("x is null");
++        errors.record("ItemsAdder", "Error occurred while enabling ItemsAdder v4.0.16 (Is it up to date?)", npe, true);
++        errors.record("SwagClaims", "Failed to register events for class com.SwagDev.SwagClaims.L because dev/lone/itemsadder/api/Events/FurnitureBreakEvent does not exist.", null, false);
++        errors.record("server", "ignored", null, false);
++        return BootReport.build(List.of(SWAGCORE, ITEMSADDER, SWAGCLAIMS, QUIET), errors, KNOWN);
++    }
++
++    @Test
++    void buildsCard() {
++        final BootReport report = sample();
++        assertEquals(List.of(SWAGCORE), report.ok());
++        assertEquals(2, report.failed().size());
++        assertEquals("ItemsAdder", report.failed().get(0).plugin().name());
++        assertEquals("NullPointerException during enable. Known issue: Bundled FastNbt is too old", report.failed().get(0).reason());
++        assertEquals("Quiet", report.failed().get(1).plugin().name());
++        assertEquals("disabled itself during startup", report.failed().get(1).reason());
++        assertEquals(1, report.degraded().size());
++        assertEquals("SwagClaims", report.degraded().get(0).plugin().name());
++        assertEquals("depends on ItemsAdder, which failed", report.degraded().get(0).reason());
++    }
++
++    @Test
++    void degradedWithoutDependencyShowsFirstError() {
++        final StartupErrors errors = new StartupErrors();
++        errors.record("SwagCore", "Could not load scoreboard.yml: " + "x".repeat(200), null, false);
++        errors.record("SwagCore", "second", null, false);
++        final BootReport report = BootReport.build(List.of(SWAGCORE), errors, KNOWN);
++        final String reason = report.degraded().get(0).reason();
++        assertTrue(reason.startsWith("2 errors during startup, first: Could not load scoreboard.yml: "), reason);
++        assertTrue(reason.length() <= "2 errors during startup, first: ".length() + 100 + 3, reason);
++    }
++
++    @Test
++    void render() {
++        final List<String> lines = sample().render();
++        assertEquals("[SPaper] Boot report: 1 OK, 2 failed, 1 degraded", lines.get(0));
++        assertTrue(lines.get(1).startsWith("[SPaper]   FAILED   ItemsAdder 4.0.16: "), lines.get(1));
++        assertTrue(lines.get(3).startsWith("[SPaper]   DEGRADED SwagClaims 1.0.0: "), lines.get(3));
++        assertEquals("[SPaper] Full traces are in logs/latest.log. /spaper errors lists grouped errors.", lines.get(lines.size() - 1));
++    }
++
++    @Test
++    void cleanReportIsOneLine() {
++        final BootReport report = BootReport.build(List.of(SWAGCORE, SWAGCLAIMS), new StartupErrors(), KNOWN);
++        assertEquals(List.of("[SPaper] Boot report: all 2 plugins OK"), report.render());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java b/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
+index 04ddae50612062059db8d39c3bcdd8af4f64df65..7d1bfe9be1d8cd1bf2774fe8db393b06845b23a4 100644
+--- a/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
++++ b/src/test/java/com/swag617/spaper/diagnostics/ConsoleGroupingFilterTest.java
+@@ -136,6 +136,34 @@ class ConsoleGroupingFilterTest {
+         assertTrue(this.sink.stream().noneMatch(l -> l.contains("Looks like")), this.sink.toString());
+     }
+ 
++    @Test
++    void startupErrorsAreRecordedOncePerEvent() {
++        final LogEvent e = Log4jLogEvent.newBuilder()
++            .setLoggerName("SwagCore")
++            .setLevel(Level.ERROR)
++            .setMessage(new SimpleMessage("Could not load config"))
++            .build();
++        this.filter.filter(e);
++        this.filter.filter(e); // second console appender, same event
++        assertEquals(1, this.filter.startupErrors().count("SwagCore"));
++    }
++
++    @Test
++    void warningsAndPostStartupErrorsAreNotRecorded() {
++        this.filter.filter(Log4jLogEvent.newBuilder().setLoggerName("SwagCore").setLevel(Level.WARN)
++            .setMessage(new SimpleMessage("just a warning")).build());
++        this.filter.stopStartupRecording();
++        this.filter.filter(Log4jLogEvent.newBuilder().setLoggerName("SwagCore").setLevel(Level.ERROR)
++            .setMessage(new SimpleMessage("after startup")).build());
++        assertEquals(0, this.filter.startupErrors().count("SwagCore"));
++    }
++
++    @Test
++    void enableFailureIsFlagged() {
++        this.filter.filter(serverEvent("Error occurred while enabling SwagCore v1.0.47 (Is it up to date?)", sameSite()));
++        assertTrue(this.filter.startupErrors().forPlugin("SwagCore").get(0).enableFailure());
++    }
++
+     @Test
+     void filterNeverLogsSynchronously() throws InterruptedException {
+         final List<String> direct = new CopyOnWriteArrayList<>();
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/DependencyGuessTest.java b/src/test/java/com/swag617/spaper/diagnostics/DependencyGuessTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f306d0ae08502624b5ac3790397ab976903c4786
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/DependencyGuessTest.java
+@@ -0,0 +1,42 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class DependencyGuessTest {
++    private static final PluginRef ITEMSADDER = new PluginRef("ItemsAdder", "4.0.16", "ItemsAdder_4.0.16.jar", "dev.lone.itemsadder.main", false);
++    private static final PluginRef SWAGCORE = new PluginRef("SwagCore", "1.0.47", "SwagCore-1.0.47.jar", "com.SwagDev.SwagCore", false);
++    private static final PluginRef SHORT = new PluginRef("Short", "1", "Short.jar", "itemsadder", false);
++
++    @Test
++    void slashedClassNameMatchesFailedPlugin() {
++        assertEquals(Optional.of("ItemsAdder"), DependencyGuess.failedDependency(
++            "Failed to register events for class x.Y because dev/lone/itemsadder/api/Events/FurnitureBreakEvent does not exist.",
++            List.of(ITEMSADDER)));
++    }
++
++    @Test
++    void unrelatedClassDoesNotMatch() {
++        assertEquals(Optional.empty(), DependencyGuess.failedDependency("NoClassDefFoundError: com/other/Foo", List.of(ITEMSADDER)));
++    }
++
++    @Test
++    void sameAuthorDifferentPluginDoesNotMatch() {
++        assertEquals(Optional.empty(), DependencyGuess.failedDependency(
++            "at com.SwagDev.SwagJobs.JobManager.load(JobManager.java:10)", List.of(SWAGCORE)));
++    }
++
++    @Test
++    void singleSegmentPackageNeverMatches() {
++        assertEquals(Optional.empty(), DependencyGuess.failedDependency("itemsadder.Foo missing", List.of(SHORT)));
++    }
++
++    @Test
++    void longestMatchWins() {
++        final PluginRef api = new PluginRef("IAApi", "1", "IAApi.jar", "dev.lone.itemsadder.api", false);
++        assertEquals(Optional.of("IAApi"), DependencyGuess.failedDependency("dev/lone/itemsadder/api/Events/X", List.of(ITEMSADDER, api)));
++    }
++}
