@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:54:07 -0500
+Subject: [PATCH] Diagnostics: exception-grouping config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index b398c212244cd26f3d6fe0d557138d9b762a9539..277a4bde1bcb81790170393961b7acc8ee53fdd2 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -128,6 +128,17 @@ public final class SPaperConfig {
+         healthPollIntervalMillis = getInt("health.poll-interval-millis", 1000);
+     }
+ 
++    // Diagnostics: group repeated exceptions on the live console. logs/latest.log always
++    // keeps every raw line; only the console and server GUI show one trace per distinct
++    // error plus a periodic "repeated N times" summary.
++    public static boolean diagnosticsGroupingEnabled;
++    public static int diagnosticsSummaryIntervalMinutes;
++
++    private static void diagnosticsExceptionGrouping() {
++        diagnosticsGroupingEnabled = getBoolean("diagnostics.exception-grouping.enabled", true);
++        diagnosticsSummaryIntervalMinutes = Math.max(1, getInt("diagnostics.exception-grouping.summary-interval-minutes", 5));
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
