@@ -1,0 +1,1229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:41:27 -0500
+Subject: [PATCH] Data: what-changed timeline (/spaper changes)
+
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index 5c07352333d35e24426b068aead3bbbb184eac72..0da8611484e4568fef44b49566906503b5c9ee63 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -154,6 +154,58 @@ public final class SPaperData implements DataHost {
+         return SPaperConfig.dataFlightRecorderEnabled;
+     }
+ 
++    @Override
++    public boolean changeTrackingEnabled() {
++        return SPaperConfig.dataChangeTrackingEnabled;
++    }
++
++    @Override
++    public String serverVersion() {
++        return Bukkit.getVersion();
++    }
++
++    @Override
++    public java.util.List<PluginJar> pluginJars() {
++        final java.util.List<PluginJar> out = new java.util.ArrayList<>();
++        for (final org.bukkit.plugin.Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
++            @Nullable Path jar = null;
++            try {
++                final java.security.CodeSource source = plugin.getClass().getProtectionDomain().getCodeSource();
++                if (source != null && source.getLocation() != null) {
++                    jar = Path.of(source.getLocation().toURI());
++                }
++            } catch (final java.net.URISyntaxException | RuntimeException e) {
++                // no jar: compared by version only
++            }
++            out.add(new PluginJar(plugin.getName(), plugin.getPluginMeta().getVersion(), jar));
++        }
++        return out;
++    }
++
++    @Override
++    public java.util.List<Path> configFiles() {
++        final Path root = this.serverRoot();
++        final java.util.List<Path> out = new java.util.ArrayList<>();
++        for (final String name : java.util.List.of("server.properties", "bukkit.yml", "spigot.yml", "config/paper-global.yml", "config/paper-world-defaults.yml", "spaper.yml")) {
++            final Path file = root.resolve(name);
++            if (java.nio.file.Files.isRegularFile(file)) {
++                out.add(file);
++            }
++        }
++        for (final org.bukkit.plugin.Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
++            final Path file = plugin.getDataFolder().toPath().resolve("config.yml").toAbsolutePath();
++            if (java.nio.file.Files.isRegularFile(file)) {
++                out.add(file);
++            }
++        }
++        return out;
++    }
++
++    @Override
++    public Path serverRoot() {
++        return Path.of("").toAbsolutePath();
++    }
++
+     @Override
+     public boolean mainThreadIoEnabled() {
+         return SPaperConfig.dataMainThreadIoEnabled;
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 9fcc4ea15f5688479ac5b1bc21d3ef89c3ce52b0..7e98040d4c51d04108167e08bfbd45f845d72cd8 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -55,8 +55,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -67,6 +67,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".plugins", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".incidents", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".io", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".changes", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -111,6 +112,9 @@ public final class SPaperCommand extends Command {
+             if ("io".startsWith(partial)) {
+                 completions.add("io");
+             }
++            if ("changes".startsWith(partial)) {
++                completions.add("changes");
++            }
+             return completions;
+         }
+         if (args.length == 2 && args[0].equalsIgnoreCase("incidents")) {
+@@ -183,6 +187,19 @@ public final class SPaperCommand extends Command {
+             return this.executeHistory(sender, args.length > 1 ? args[1] : "24h");
+         }
+ 
++        if (args[0].equalsIgnoreCase("changes")) {
++            if (!testPermission(sender, BASE_PERM + ".changes")) {
++                return true;
++            }
++            final Data data = Data.current();
++            if (data == null) {
++                sender.sendMessage(text("Data collection is not running.", RED));
++                return true;
++            }
++            data.runAsync("changes command", () -> sendDataLines(sender, data.changesLines()));
++            return true;
++        }
++
+         if (args[0].equalsIgnoreCase("io")) {
+             if (!testPermission(sender, BASE_PERM + ".io")) {
+                 return true;
+diff --git a/src/main/java/com/swag617/spaper/data/BootDiff.java b/src/main/java/com/swag617/spaper/data/BootDiff.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b93a242cc41510ec7f6c3fd702967cea0745f5c9
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/BootDiff.java
+@@ -0,0 +1,63 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** What changed between two boots. */
++@DefaultQualifier(NonNull.class)
++public final class BootDiff {
++    private BootDiff() {
++    }
++
++    public static List<Change> between(final @Nullable BootRecord prev, final BootRecord cur) {
++        final List<Change> out = new ArrayList<>();
++        if (prev == null) {
++            return out;
++        }
++        if (!prev.server().equals(cur.server())) {
++            out.add(new Change(Change.Kind.SERVER_UPDATED, "server", prev.server(), cur.server()));
++        }
++        if (!prev.java().equals(cur.java())) {
++            out.add(new Change(Change.Kind.JAVA_CHANGED, "Java", prev.java(), cur.java()));
++        }
++        final Map<String, BootRecord.PluginEntry> before = byName(prev.plugins());
++        final Map<String, BootRecord.PluginEntry> after = byName(cur.plugins());
++        after.forEach((name, now) -> {
++            final BootRecord.PluginEntry was = before.get(name);
++            if (was == null) {
++                out.add(new Change(Change.Kind.PLUGIN_ADDED, name, null, now.version()));
++            } else if (!was.version().equals(now.version())) {
++                out.add(new Change(Change.Kind.PLUGIN_UPDATED, name, was.version(), now.version()));
++            } else if (!was.sha256().equals(now.sha256()) && !was.sha256().isEmpty() && !now.sha256().isEmpty()) {
++                out.add(new Change(Change.Kind.PLUGIN_REBUILT, name, was.version(), now.version()));
++            }
++        });
++        before.forEach((name, was) -> {
++            if (!after.containsKey(name)) {
++                out.add(new Change(Change.Kind.PLUGIN_REMOVED, name, was.version(), null));
++            }
++        });
++        // a config file that appears or disappears goes with its plugin; only edits are changes
++        new TreeMap<>(cur.configs()).forEach((path, hash) -> {
++            final String was = prev.configs().get(path);
++            if (was != null && !was.equals(hash)) {
++                out.add(new Change(Change.Kind.CONFIG_EDITED, path, null, null));
++            }
++        });
++        return out;
++    }
++
++    private static Map<String, BootRecord.PluginEntry> byName(final List<BootRecord.PluginEntry> plugins) {
++        final Map<String, BootRecord.PluginEntry> out = new LinkedHashMap<>();
++        for (final BootRecord.PluginEntry p : plugins) {
++            out.put(p.name(), p);
++        }
++        return new TreeMap<>(out);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/BootRecord.java b/src/main/java/com/swag617/spaper/data/BootRecord.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e99af4a5644b94f2479bf045d3d0d7f4f3caf4a
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/BootRecord.java
+@@ -0,0 +1,76 @@
++package com.swag617.spaper.data;
++
++import com.google.gson.Gson;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParseException;
++import com.google.gson.JsonParser;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.TreeMap;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** One line of {@code boots.jsonl}: what the server started with. Fingerprints only, never file contents. */
++@DefaultQualifier(NonNull.class)
++public record BootRecord(long t, String server, String java, List<PluginEntry> plugins, Map<String, String> configs) {
++    private static final Gson GSON = new Gson();
++
++    public BootRecord {
++        plugins = List.copyOf(plugins);
++        configs = Map.copyOf(configs);
++    }
++
++    public record PluginEntry(String name, String version, String sha256) {
++    }
++
++    public String toJson() {
++        final JsonObject o = new JsonObject();
++        o.addProperty("t", this.t);
++        o.addProperty("server", this.server);
++        o.addProperty("java", this.java);
++        final JsonArray list = new JsonArray();
++        for (final PluginEntry p : this.plugins) {
++            final JsonObject e = new JsonObject();
++            e.addProperty("name", p.name());
++            e.addProperty("version", p.version());
++            e.addProperty("sha256", p.sha256());
++            list.add(e);
++        }
++        o.add("plugins", list);
++        final JsonObject cfg = new JsonObject();
++        new TreeMap<>(this.configs).forEach(cfg::addProperty);
++        o.add("configs", cfg);
++        return GSON.toJson(o);
++    }
++
++    public static Optional<BootRecord> fromJson(final String line) {
++        try {
++            final JsonElement root = JsonParser.parseString(line);
++            if (!root.isJsonObject()) {
++                return Optional.empty();
++            }
++            final JsonObject o = root.getAsJsonObject();
++            if (!o.has("t") || !o.has("server") || !o.has("java")) {
++                return Optional.empty();
++            }
++            final List<PluginEntry> plugins = new ArrayList<>();
++            if (o.has("plugins")) {
++                for (final JsonElement e : o.getAsJsonArray("plugins")) {
++                    final JsonObject p = e.getAsJsonObject();
++                    plugins.add(new PluginEntry(p.get("name").getAsString(), p.get("version").getAsString(), p.get("sha256").getAsString()));
++                }
++            }
++            final Map<String, String> configs = new TreeMap<>();
++            if (o.has("configs")) {
++                o.getAsJsonObject("configs").entrySet().forEach(e -> configs.put(e.getKey(), e.getValue().getAsString()));
++            }
++            return Optional.of(new BootRecord(o.get("t").getAsLong(), o.get("server").getAsString(), o.get("java").getAsString(), plugins, configs));
++        } catch (final JsonParseException | IllegalStateException | UnsupportedOperationException | NullPointerException | ClassCastException e) {
++            return Optional.empty();
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/BootStore.java b/src/main/java/com/swag617/spaper/data/BootStore.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cad1fe5dcd26e68febc93f74c7644890035ee36f
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/BootStore.java
+@@ -0,0 +1,85 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.util.ArrayList;
++import java.util.List;
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** {@code boots.jsonl}: one {@link BootRecord} per boot. Data thread only. */
++@DefaultQualifier(NonNull.class)
++public final class BootStore {
++    private static final Logger LOGGER = LogManager.getLogger("SPaper");
++    private final Path file;
++
++    public BootStore(final Path file) {
++        this.file = file;
++    }
++
++    public synchronized void append(final BootRecord r) {
++        try {
++            Files.createDirectories(this.file.getParent());
++            Files.writeString(this.file, r.toJson() + "\n", StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
++        } catch (final IOException e) {
++            LOGGER.warn("[SPaper] Could not write {}: {}", this.file, e.toString());
++        }
++    }
++
++    /**
++     * Drops boots older than {@code keepFromEpochSec}, keeping the newest older one as the baseline the
++     * first kept boot is compared against (and always the newest boot). Rewrites the file atomically,
++     * and only when something is dropped.
++     */
++    public synchronized void prune(final long keepFromEpochSec) {
++        final List<BootRecord> all = this.readAll();
++        int firstKept = all.size();
++        for (int i = 0; i < all.size(); i++) {
++            if (all.get(i).t() >= keepFromEpochSec) {
++                firstKept = i;
++                break;
++            }
++        }
++        final int from = Math.max(0, firstKept - 1);
++        if (from == 0) {
++            return;
++        }
++        final StringBuilder out = new StringBuilder();
++        for (final BootRecord r : all.subList(from, all.size())) {
++            out.append(r.toJson()).append('\n');
++        }
++        final Path tmp = this.file.resolveSibling(this.file.getFileName() + ".tmp");
++        try {
++            Files.writeString(tmp, out, StandardCharsets.UTF_8);
++            Files.move(tmp, this.file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++        } catch (final IOException e) {
++            LOGGER.warn("[SPaper] Could not prune {}: {}", this.file, e.toString());
++        }
++    }
++
++    public synchronized List<BootRecord> readAll() {
++        final List<BootRecord> out = new ArrayList<>();
++        final List<String> lines;
++        try {
++            lines = Files.readAllLines(this.file, StandardCharsets.UTF_8);
++        } catch (final NoSuchFileException e) {
++            return out;
++        } catch (final IOException e) {
++            LOGGER.warn("[SPaper] Could not read {}: {}", this.file, e.toString());
++            return out;
++        }
++        for (final String line : lines) {
++            if (!line.isBlank()) {
++                BootRecord.fromJson(line).ifPresent(out::add);
++            }
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/Change.java b/src/main/java/com/swag617/spaper/data/Change.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b874cca47591438042e0011e006e101b22a81c98
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/Change.java
+@@ -0,0 +1,42 @@
++package com.swag617.spaper.data;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** One difference between two boots. */
++@DefaultQualifier(NonNull.class)
++public record Change(Kind kind, String subject, @Nullable String from, @Nullable String to) {
++    public enum Kind {
++        SERVER_UPDATED, JAVA_CHANGED, PLUGIN_ADDED, PLUGIN_REMOVED, PLUGIN_UPDATED, PLUGIN_REBUILT, CONFIG_EDITED
++    }
++
++    public String describe() {
++        return switch (this.kind) {
++            case SERVER_UPDATED -> "server updated " + this.from + " to " + this.to;
++            case JAVA_CHANGED -> "Java changed " + this.from + " to " + this.to;
++            case PLUGIN_ADDED -> this.subject + " " + this.to + " added";
++            case PLUGIN_REMOVED -> this.subject + " " + this.from + " removed";
++            case PLUGIN_UPDATED -> this.subject + " updated " + this.from + " to " + this.to;
++            case PLUGIN_REBUILT -> this.subject + " " + this.to + " replaced with a different jar (same version)";
++            case CONFIG_EDITED -> this.subject + " edited";
++        };
++    }
++
++    /** The same change as a verb phrase after "That boot", e.g. "updated MythicMobs 5.6 to 5.7". */
++    String asAction() {
++        return switch (this.kind) {
++            case SERVER_UPDATED -> "updated the server " + this.from + " to " + this.to;
++            case JAVA_CHANGED -> "changed Java " + this.from + " to " + this.to;
++            case PLUGIN_ADDED -> "added " + this.subject + " " + this.to;
++            case PLUGIN_REMOVED -> "removed " + this.subject + " " + this.from;
++            case PLUGIN_UPDATED -> "updated " + this.subject + " " + this.from + " to " + this.to;
++            case PLUGIN_REBUILT -> "replaced the " + this.subject + " " + this.to + " jar";
++            case CONFIG_EDITED -> "edited " + this.subject;
++        };
++    }
++
++    boolean aboutPlugin() {
++        return this.kind == Kind.PLUGIN_ADDED || this.kind == Kind.PLUGIN_UPDATED || this.kind == Kind.PLUGIN_REBUILT;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/ChangesView.java b/src/main/java/com/swag617/spaper/data/ChangesView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e61a9728518a1de119c6d1014a6ea0268f0d62d
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/ChangesView.java
+@@ -0,0 +1,83 @@
++package com.swag617.spaper.data;
++
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** {@code /spaper changes} and the daily regression console line. */
++@DefaultQualifier(NonNull.class)
++public final class ChangesView {
++    private static final DateTimeFormatter SHORT = DateTimeFormatter.ofPattern("EEE HH:mm", Locale.ROOT);
++    private static final DateTimeFormatter LONG = DateTimeFormatter.ofPattern("EEE yyyy-MM-dd HH:mm", Locale.ROOT);
++
++    /** One boot (or group of boots within 24 h) with changes; {@code regression} is null until there is enough data. */
++    public record Row(BootRecord boot, List<Change> changes, @Nullable Regression regression) {
++    }
++
++    private ChangesView() {
++    }
++
++    public static String consoleLine(final Regression r, final ZoneId zone) {
++        Change primary = r.changes().isEmpty() ? null : r.changes().get(0);
++        double worstIncrease = Double.NEGATIVE_INFINITY;
++        for (final Change c : r.changes()) {
++            final double[] cost = r.changedPluginCost().get(c.subject());
++            if (c.aboutPlugin() && cost != null && cost[1] - cost[0] > worstIncrease) {
++                worstIncrease = cost[1] - cost[0];
++                primary = c;
++            }
++        }
++        final StringBuilder line = new StringBuilder(String.format(Locale.ROOT, "[SPaper] MSPT has averaged %.0f since %s (%.0f before).",
++            r.afterMspt(), SHORT.format(Instant.ofEpochSecond(r.boot().t()).atZone(zone)), r.beforeMspt()));
++        if (primary != null) {
++            line.append(" That boot ").append(primary.asAction());
++            final int others = r.changes().size() - 1;
++            if (others > 0) {
++                line.append(" (and ").append(others).append(others == 1 ? " other change)" : " other changes)");
++            }
++            final double[] cost = r.changedPluginCost().get(primary.subject());
++            if (primary.aboutPlugin() && cost != null) {
++                line.append(String.format(Locale.ROOT, ", whose own cost went %.1f to %.1f ms/tick", cost[0], cost[1]));
++            }
++            line.append('.');
++        }
++        return line.append(" See /spaper changes.").toString();
++    }
++
++    public static List<String> render(final List<Row> rows, final ZoneId zone) {
++        if (rows.isEmpty()) {
++            return List.of("No changes recorded yet.");
++        }
++        final List<Row> sorted = new ArrayList<>(rows);
++        sorted.sort(Comparator.<Row>comparingInt(r -> r.regression() != null && r.regression().flagged() ? 0 : 1)
++            .thenComparing(Comparator.<Row>comparingLong(r -> r.boot().t()).reversed()));
++        final List<String> out = new ArrayList<>();
++        out.add("Boots with changes (regressions first, then newest). MSPT is the median over minutes with players online,");
++        out.add("7 days before the change vs. from the change until the next one.");
++        for (final Row row : sorted.subList(0, Math.min(10, sorted.size()))) {
++            final String when = LONG.format(Instant.ofEpochSecond(row.boot().t()).atZone(zone));
++            final Regression r = row.regression();
++            if (r == null) {
++                out.add(" " + when + "  not enough data yet (needs 24 h and 60 minutes with players online on each side)");
++            } else {
++                out.add(String.format(Locale.ROOT, " %s  %sMSPT %.1f -> %.1f", when, r.flagged() ? "REGRESSION  " : "", r.beforeMspt(), r.afterMspt()));
++            }
++            for (final Change c : row.changes()) {
++                final double[] cost = r == null ? null : r.changedPluginCost().get(c.subject());
++                out.add("   - " + c.describe() + (c.aboutPlugin() && cost != null
++                    ? String.format(Locale.ROOT, "  (own cost %.1f -> %.1f ms/tick)", cost[0], cost[1]) : ""));
++            }
++            if (r != null && (r.newErrorsBefore() > 0 || r.newErrorsAfter() > 0)) {
++                out.add(String.format(Locale.ROOT, "   New error types per day: %d -> %d", r.newErrorsBefore(), r.newErrorsAfter()));
++            }
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index f0f8afe8441749ef71868ad106a6cbb7327cffaa..27b4a63c3b96c0b367f878357436c2ccb97b3b78 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -49,6 +49,7 @@ public final class Data {
+     private final MinuteAccumulator accumulator = new MinuteAccumulator();
+     private final @Nullable PluginCostTracker costs;
+     private final IncidentStore incidents;
++    private final BootStore boots;
+     private final @Nullable IncidentDetector detector;
+     private final @Nullable FreezeWatchdog watchdog;
+     private final List<GarbageCollectorMXBean> pauseCollectors;
+@@ -115,6 +116,7 @@ public final class Data {
+         this.costs = host.pluginCostEnabled() ? new PluginCostTracker(Thread.currentThread(), System::nanoTime) : null;
+         this.history = new HistoryStore(host.dataFolder().resolve("history"), this.zone);
+         this.incidents = new IncidentStore(host.dataFolder().resolve("incidents"), this.zone);
++        this.boots = new BootStore(host.dataFolder().resolve("boots.jsonl"));
+         final List<GarbageCollectorMXBean> collectors = new ArrayList<>();
+         for (final GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+             if (!gc.getName().contains("Concurrent") && !gc.getName().contains("Cycles")) {
+@@ -222,6 +224,22 @@ public final class Data {
+             }
+             this.watchdog.start();
+         }
++        if (this.host.changeTrackingEnabled()) {
++            final long now = System.currentTimeMillis() / 1000L;
++            final String server = this.host.serverVersion();
++            final List<DataHost.PluginJar> jars = this.host.pluginJars();
++            final List<Path> configs = this.host.configFiles();
++            this.submit("boot record", () -> this.recordBoot(now, server, jars, configs));
++            this.executor.scheduleAtFixedRate(() -> this.safely("regression check", this::regressionNotice), 24L, 24L, TimeUnit.HOURS);
++        }
++    }
++
++    /** Data thread: {@code /spaper changes}. */
++    public List<String> changesLines() {
++        if (!this.host.changeTrackingEnabled()) {
++            return List.of("Change tracking is off (data.change-tracking.enabled in spaper.yml).");
++        }
++        return ChangesView.render(this.changeRows(), this.zone);
+     }
+ 
+     /** Main thread: a plugin's event handler, sync task or command is about to run. */
+@@ -548,6 +566,7 @@ public final class Data {
+         report.errors(errors);
+         this.addProfile(report, closed.openedMillis(), closed.closedMillis());
+         this.addIoSection(report, closed.openedMillis(), closed.closedMillis());
++        this.addRecentChanges(report, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+         this.pastIncidents.addLast(new long[] {closed.openedMillis(), closed.closedMillis()});
+@@ -612,6 +631,7 @@ public final class Data {
+         report.addSection("Crash", trace);
+         this.addProfile(report, closed.openedMillis() - 60_000L, closed.closedMillis());
+         this.addIoSection(report, closed.openedMillis() - 60_000L, closed.closedMillis());
++        this.addRecentChanges(report, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+         this.host.log("[SPaper] Crash incident written: spaper-data/incidents/" + id + "/report.txt");
+@@ -645,6 +665,107 @@ public final class Data {
+         }
+     }
+ 
++    // ---- change tracking (data thread) ----
++
++    /** {@code /spaper changes} and the regression check look back this far; boots.jsonl keeps the same span. */
++    private static final long CHANGE_WINDOW_SECONDS = 30L * 86_400L;
++
++    private void recordBoot(final long t, final String server, final List<DataHost.PluginJar> jars, final List<Path> configs) {
++        final List<BootRecord.PluginEntry> plugins = new ArrayList<>();
++        for (final DataHost.PluginJar jar : jars) {
++            String sha = "";
++            final Path file = jar.jar();
++            if (file != null && Files.isRegularFile(file)) {
++                try {
++                    sha = Fingerprints.sha256(file);
++                } catch (final IOException | RuntimeException e) {
++                    // unreadable jar: compared by version only
++                }
++            }
++            plugins.add(new BootRecord.PluginEntry(jar.name(), jar.version(), sha));
++        }
++        final Path root = this.host.serverRoot().toAbsolutePath();
++        final Map<String, String> fingerprints = new java.util.TreeMap<>();
++        for (final Path file : configs) {
++            try {
++                final Path absolute = file.toAbsolutePath();
++                final String key = (absolute.startsWith(root) ? root.relativize(absolute) : absolute).toString().replace('\\', '/');
++                fingerprints.put(key, Fingerprints.sha256(absolute));
++            } catch (final IOException | RuntimeException e) {
++                // a file that cannot be read is left out of this boot's record
++            }
++        }
++        this.boots.append(new BootRecord(t, server, System.getProperty("java.version", "?"), plugins, fingerprints));
++        this.boots.prune(t - CHANGE_WINDOW_SECONDS);
++        this.regressionNotice();
++    }
++
++    /** Boots with changes from the last 30 days, oldest first, each with its comparison when there is enough data. */
++    private List<ChangesView.Row> changeRows() {
++        final long now = System.currentTimeMillis() / 1000L;
++        final List<RegressionCheck.Group> groups = new ArrayList<>();
++        for (final RegressionCheck.Group g : RegressionCheck.groups(this.boots.readAll(), now)) {
++            if (g.boot().t() >= now - CHANGE_WINDOW_SECONDS) {
++                groups.add(g);
++            }
++        }
++        if (groups.isEmpty()) {
++            return List.of();
++        }
++        final List<MinuteRecord> history = this.history.read(groups.get(0).boot().t() - RegressionCheck.BEFORE_SECONDS, now);
++        final List<ChangesView.Row> rows = new ArrayList<>();
++        for (final RegressionCheck.Group g : groups) {
++            rows.add(new ChangesView.Row(g.boot(), g.changes(), RegressionCheck.evaluate(g.boot(), g.changes(), g.until(), history, now).orElse(null)));
++        }
++        return rows;
++    }
++
++    /** At boot and daily: one console line when the newest change made the server slower (at most once per day). */
++    private void regressionNotice() {
++        final List<ChangesView.Row> rows = this.changeRows();
++        if (rows.isEmpty()) {
++            return;
++        }
++        final Regression newest = rows.get(rows.size() - 1).regression();
++        if (newest == null || !newest.flagged()) {
++            return;
++        }
++        final Path marker = this.host.dataFolder().resolve("regression-notice.txt");
++        final String today = LocalDate.now(this.zone).toString();
++        try {
++            if (Files.isRegularFile(marker) && Files.readString(marker).strip().equals(today)) {
++                return;
++            }
++            Files.writeString(marker, today);
++        } catch (final IOException e) {
++            // print anyway
++        }
++        this.host.log(ChangesView.consoleLine(newest, this.zone));
++    }
++
++    private void addRecentChanges(final IncidentReport report, final long atMillis) {
++        if (!this.host.changeTrackingEnabled()) {
++            return;
++        }
++        final long from = atMillis / 1000L - 7L * 86_400L;
++        final java.time.format.DateTimeFormatter when = java.time.format.DateTimeFormatter.ofPattern("EEE yyyy-MM-dd HH:mm", Locale.ROOT);
++        final List<String> lines = new ArrayList<>();
++        @Nullable BootRecord prev = null;
++        for (final BootRecord boot : this.boots.readAll()) {
++            final List<Change> diff = BootDiff.between(prev, boot);
++            prev = boot;
++            if (boot.t() >= from) {
++                for (final Change c : diff) {
++                    lines.add(" " + when.format(java.time.Instant.ofEpochSecond(boot.t()).atZone(this.zone)) + "  " + c.describe());
++                }
++            }
++        }
++        if (lines.isEmpty()) {
++            lines.add(" No server, Java, plugin or config changes in the last 7 days.");
++        }
++        report.addSection("Recent changes (last 7 days)", lines);
++    }
++
+     /** Each plugin's main-thread I/O in the window as ms per tick, for the first likely-cause rule. */
+     private Map<String, LikelyCause.IoBlock> ioBlocks(final long fromMillis, final long toMillis, final long ticks) {
+         final IoGroups groups = this.io;
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index 30ae12b30ad185c7bee396491bb64d8180d8e96d..b009157ddf1e74567ff1207f37665a4835a5449b 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -41,6 +41,23 @@ public interface DataHost {
+ 
+     int mainThreadIoThresholdMs();
+ 
++    boolean changeTrackingEnabled();
++
++    /** The server's version string, as shown by /version. */
++    String serverVersion();
++
++    /** Every loaded plugin, with its jar when it can be found. Main thread, at startup. */
++    java.util.List<PluginJar> pluginJars();
++
++    /** Existing settings files to fingerprint (server configs and each plugin's config.yml). */
++    java.util.List<Path> configFiles();
++
++    /** Config paths are stored relative to this folder. */
++    Path serverRoot();
++
++    record PluginJar(String name, String version, java.nio.file.@org.checkerframework.checker.nullness.qual.Nullable Path jar) {
++    }
++
+     int flightRecorderWindowMinutes();
+ 
+     long flightRecorderMaxDiskMb();
+diff --git a/src/main/java/com/swag617/spaper/data/Fingerprints.java b/src/main/java/com/swag617/spaper/data/Fingerprints.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dbeb57693729f07f069056b08be492c5c455971
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/Fingerprints.java
+@@ -0,0 +1,49 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.HexFormat;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** SHA-256 of a file. For {@code .properties} files, comment lines are skipped (the server rewrites a date comment on every save). */
++@DefaultQualifier(NonNull.class)
++public final class Fingerprints {
++    private Fingerprints() {
++    }
++
++    public static String sha256(final Path file) throws IOException {
++        final MessageDigest digest = newDigest();
++        if (file.getFileName() != null && file.getFileName().toString().endsWith(".properties")) {
++            for (final String line : Files.readAllLines(file, StandardCharsets.ISO_8859_1)) {
++                final String trimmed = line.stripLeading();
++                if (!trimmed.startsWith("#") && !trimmed.startsWith("!")) {
++                    digest.update(line.getBytes(StandardCharsets.ISO_8859_1));
++                    digest.update((byte) '\n');
++                }
++            }
++        } else {
++            try (InputStream in = Files.newInputStream(file)) {
++                final byte[] buffer = new byte[64 * 1024];
++                int n;
++                while ((n = in.read(buffer)) > 0) {
++                    digest.update(buffer, 0, n);
++                }
++            }
++        }
++        return HexFormat.of().formatHex(digest.digest());
++    }
++
++    private static MessageDigest newDigest() {
++        try {
++            return MessageDigest.getInstance("SHA-256");
++        } catch (final NoSuchAlgorithmException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/Regression.java b/src/main/java/com/swag617/spaper/data/Regression.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9632795d2fcec548370d6330fad78c15a0d83321
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/Regression.java
+@@ -0,0 +1,16 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import java.util.Map;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Before/after comparison for one boot with changes. MSPT values are medians over minutes
++ * with players online; {@code changedPluginCost} maps each added, updated or rebuilt plugin
++ * to {before, after} ms/tick; error counts are new error groups per day.
++ */
++@DefaultQualifier(NonNull.class)
++public record Regression(BootRecord boot, List<Change> changes, double beforeMspt, double afterMspt,
++                         Map<String, double[]> changedPluginCost, int newErrorsBefore, int newErrorsAfter, boolean flagged) {
++}
+diff --git a/src/main/java/com/swag617/spaper/data/RegressionCheck.java b/src/main/java/com/swag617/spaper/data/RegressionCheck.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..061c438b3f13e3f41cf27400c07b60cc52fb481e
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/RegressionCheck.java
+@@ -0,0 +1,126 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Did a boot with changes make the server slower? */
++@DefaultQualifier(NonNull.class)
++public final class RegressionCheck {
++    static final long DAY = 86_400L;
++    static final long BEFORE_SECONDS = 7L * DAY;
++    static final int MIN_PLAYER_MINUTES = 60;
++    static final double WORSE_RATIO = 1.25;
++    static final double WORSE_MS = 3.0;
++
++    /** Boots with changes, merged when the next one came within 24 h; {@code until} = start of the next group, or now. */
++    public record Group(BootRecord boot, List<Change> changes, long until) {
++    }
++
++    private RegressionCheck() {
++    }
++
++    /**
++     * Groups boots (oldest first) by their changes. A boot with changes followed by another
++     * within 24 h has too little data of its own, so the two are judged together from the
++     * first one.
++     */
++    public static List<Group> groups(final List<BootRecord> boots, final long nowEpochSec) {
++        final List<BootRecord> starts = new ArrayList<>();
++        final List<List<Change>> changes = new ArrayList<>();
++        @Nullable BootRecord prev = null;
++        for (final BootRecord boot : boots) {
++            final List<Change> diff = BootDiff.between(prev, boot);
++            prev = boot;
++            if (diff.isEmpty()) {
++                continue;
++            }
++            final int last = starts.size() - 1;
++            if (last >= 0 && boot.t() - starts.get(last).t() < DAY) {
++                changes.get(last).addAll(diff);
++            } else {
++                starts.add(boot);
++                changes.add(new ArrayList<>(diff));
++            }
++        }
++        final List<Group> out = new ArrayList<>();
++        for (int i = 0; i < starts.size(); i++) {
++            final long until = i + 1 < starts.size() ? starts.get(i + 1).t() : nowEpochSec;
++            out.add(new Group(starts.get(i), List.copyOf(changes.get(i)), until));
++        }
++        return out;
++    }
++
++    public static Optional<Regression> evaluate(final BootRecord boot, final List<Change> changes, final long untilEpochSec,
++                                                final List<MinuteRecord> history, final long nowEpochSec) {
++        final long start = boot.t();
++        final long until = Math.min(untilEpochSec, nowEpochSec);
++        if (until - start < DAY) {
++            return Optional.empty();
++        }
++        final long beforeFrom = start - BEFORE_SECONDS;
++        final List<MinuteRecord> before = new ArrayList<>();
++        final List<MinuteRecord> after = new ArrayList<>();
++        int errorsBefore = 0;
++        int errorsAfter = 0;
++        long firstBefore = Long.MAX_VALUE;
++        for (final MinuteRecord m : history) {
++            if (m.t() >= beforeFrom && m.t() < start) {
++                errorsBefore += m.newErrors();
++                firstBefore = Math.min(firstBefore, m.t());
++                if (online(m)) {
++                    before.add(m);
++                }
++            } else if (m.t() >= start && m.t() < until) {
++                errorsAfter += m.newErrors();
++                if (online(m)) {
++                    after.add(m);
++                }
++            }
++        }
++        if (before.size() < MIN_PLAYER_MINUTES || after.size() < MIN_PLAYER_MINUTES) {
++            return Optional.empty();
++        }
++        final double beforeMspt = median(before);
++        final double afterMspt = median(after);
++        final boolean flagged = afterMspt >= beforeMspt * WORSE_RATIO && afterMspt - beforeMspt >= WORSE_MS;
++        final Map<String, double[]> cost = new HashMap<>();
++        for (final Change c : changes) {
++            if (c.aboutPlugin()) {
++                cost.put(c.subject(), new double[] {meanCost(before, c.subject()), meanCost(after, c.subject())});
++            }
++        }
++        final double beforeDays = Math.max(1.0, (start - firstBefore) / (double) DAY);
++        final double afterDays = Math.max(1.0, (until - start) / (double) DAY);
++        return Optional.of(new Regression(boot, changes, beforeMspt, afterMspt, cost,
++            (int) Math.round(errorsBefore / beforeDays), (int) Math.round(errorsAfter / afterDays), flagged));
++    }
++
++    private static boolean online(final MinuteRecord m) {
++        return m.players() > 0 && !m.paused();
++    }
++
++    private static double median(final List<MinuteRecord> minutes) {
++        final double[] values = new double[minutes.size()];
++        for (int i = 0; i < values.length; i++) {
++            values[i] = minutes.get(i).msptAvg();
++        }
++        java.util.Arrays.sort(values);
++        final int mid = values.length / 2;
++        return values.length % 2 == 1 ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
++    }
++
++    /** History keeps each minute's top 10 plugins; a plugin missing from a minute counts as 0 there. */
++    private static double meanCost(final List<MinuteRecord> minutes, final String plugin) {
++        double sum = 0.0;
++        for (final MinuteRecord m : minutes) {
++            sum += m.plugins().getOrDefault(plugin, 0.0);
++        }
++        return sum / minutes.size();
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/BootDiffTest.java b/src/test/java/com/swag617/spaper/data/BootDiffTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c0506d05bd1a5b46076baab89e906f90ad15f9f
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/BootDiffTest.java
+@@ -0,0 +1,69 @@
++package com.swag617.spaper.data;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BootDiffTest {
++    static BootRecord boot(final long t, final String server, final String java, final List<BootRecord.PluginEntry> plugins, final Map<String, String> configs) {
++        return new BootRecord(t, server, java, plugins, configs);
++    }
++
++    static BootRecord.PluginEntry plugin(final String name, final String version, final String sha) {
++        return new BootRecord.PluginEntry(name, version, sha);
++    }
++
++    private static final BootRecord BASE = boot(1000L, "SPaper 1.21.11-build.1", "25.0.3", List.of(
++        plugin("MythicMobs", "5.6", "aaa"), plugin("Essentials", "2.21", "bbb"), plugin("OldThing", "1.0", "ccc")),
++        Map.of("spaper.yml", "111", "server.properties", "222"));
++
++    @Test
++    void eachKind() {
++        final BootRecord cur = boot(2000L, "SPaper 1.21.11-build.2", "25.0.4", List.of(
++            plugin("MythicMobs", "5.7", "ddd"), plugin("Essentials", "2.21", "eee"), plugin("NewThing", "0.1", "fff")),
++            Map.of("spaper.yml", "333", "server.properties", "222"));
++        final List<Change> changes = BootDiff.between(BASE, cur);
++        assertTrue(changes.contains(new Change(Change.Kind.SERVER_UPDATED, "server", "SPaper 1.21.11-build.1", "SPaper 1.21.11-build.2")), changes.toString());
++        assertTrue(changes.contains(new Change(Change.Kind.JAVA_CHANGED, "Java", "25.0.3", "25.0.4")));
++        assertTrue(changes.contains(new Change(Change.Kind.PLUGIN_UPDATED, "MythicMobs", "5.6", "5.7")));
++        assertTrue(changes.contains(new Change(Change.Kind.PLUGIN_REBUILT, "Essentials", "2.21", "2.21")));
++        assertTrue(changes.contains(new Change(Change.Kind.PLUGIN_ADDED, "NewThing", null, "0.1")));
++        assertTrue(changes.contains(new Change(Change.Kind.PLUGIN_REMOVED, "OldThing", "1.0", null)));
++        assertTrue(changes.contains(new Change(Change.Kind.CONFIG_EDITED, "spaper.yml", null, null)));
++        assertEquals(7, changes.size());
++        assertEquals("MythicMobs updated 5.6 to 5.7", new Change(Change.Kind.PLUGIN_UPDATED, "MythicMobs", "5.6", "5.7").describe());
++        assertEquals("spaper.yml edited", new Change(Change.Kind.CONFIG_EDITED, "spaper.yml", null, null).describe());
++    }
++
++    @Test
++    void identicalAndFirstBootHaveNoChanges() {
++        assertTrue(BootDiff.between(BASE, boot(2000L, BASE.server(), BASE.java(), BASE.plugins(), BASE.configs())).isEmpty());
++        assertTrue(BootDiff.between(null, BASE).isEmpty());
++    }
++
++    @Test
++    void configOnlyOnOneSideIsNotAnEdit() {
++        final BootRecord cur = boot(2000L, BASE.server(), BASE.java(), BASE.plugins(), Map.of("spaper.yml", "111", "server.properties", "222", "plugins/New/config.yml", "999"));
++        assertTrue(BootDiff.between(BASE, cur).isEmpty());
++    }
++
++    @Test
++    void propertiesFingerprintIgnoresComments(@TempDir final Path dir) throws Exception {
++        final Path a = dir.resolve("a.properties");
++        final Path b = dir.resolve("b.properties");
++        final Path c = dir.resolve("c.yml");
++        Files.writeString(a, "#Minecraft server properties\n#Tue Dec 29 14:02:00 UTC 2026\nmotd=hi\n");
++        Files.writeString(b, "#Minecraft server properties\n#Wed Dec 30 09:00:00 UTC 2026\nmotd=hi\n");
++        Files.writeString(c, "#Tue Dec 29\nmotd: hi\n");
++        assertEquals(Fingerprints.sha256(a), Fingerprints.sha256(b));
++        assertNotEquals(Fingerprints.sha256(a), Fingerprints.sha256(c));
++        assertEquals(64, Fingerprints.sha256(a).length());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/BootStoreTest.java b/src/test/java/com/swag617/spaper/data/BootStoreTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8a128ee5144525332cc2c169a2ada27844cf699
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/BootStoreTest.java
+@@ -0,0 +1,42 @@
++package com.swag617.spaper.data;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardOpenOption;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class BootStoreTest {
++    @Test
++    void roundTripAndSkipsBadLines(@TempDir final Path dir) throws Exception {
++        final BootStore store = new BootStore(dir.resolve("boots.jsonl"));
++        final BootRecord one = new BootRecord(1000L, "S1", "25", List.of(new BootRecord.PluginEntry("A", "1.0", "aa")), Map.of("spaper.yml", "11"));
++        final BootRecord two = new BootRecord(2000L, "S2", "25", List.of(), Map.of());
++        store.append(one);
++        Files.writeString(dir.resolve("boots.jsonl"), "{not json\n{\"server\":\"no time\"}\n", StandardOpenOption.APPEND);
++        store.append(two);
++        assertEquals(List.of(one, two), store.readAll());
++        assertEquals(List.of(), new BootStore(dir.resolve("missing.jsonl")).readAll());
++    }
++
++    @Test
++    void pruneKeepsBaseline(@TempDir final Path dir) throws Exception {
++        final BootStore store = new BootStore(dir.resolve("boots.jsonl"));
++        final List<BootRecord> all = List.of(boot(100L), boot(200L), boot(300L), boot(400L));
++        all.forEach(store::append);
++        store.prune(50L);
++        assertEquals(all, store.readAll(), "nothing older than the cutoff: nothing dropped");
++        store.prune(250L);
++        assertEquals(List.of(boot(200L), boot(300L), boot(400L)), store.readAll(), "the last boot before the cutoff stays as the baseline");
++        store.prune(1000L);
++        assertEquals(List.of(boot(400L)), store.readAll(), "the newest boot always stays");
++    }
++
++    private static BootRecord boot(final long t) {
++        return new BootRecord(t, "S" + t, "25", List.of(new BootRecord.PluginEntry("A", "1." + t, "aa")), Map.of("spaper.yml", "11"));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/ChangesViewTest.java b/src/test/java/com/swag617/spaper/data/ChangesViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb84ae1eed724380ffc6289f843e101fa1b7ebd8
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/ChangesViewTest.java
+@@ -0,0 +1,55 @@
++package com.swag617.spaper.data;
++
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ChangesViewTest {
++    private static final ZoneId ZONE = ZoneId.of("UTC");
++    private static final long TUE = LocalDateTime.parse("2026-12-29T14:02:00").atZone(ZONE).toEpochSecond();
++    private static final BootRecord BOOT = new BootRecord(TUE, "S", "25", List.of(), Map.of());
++    private static final List<Change> CHANGES = List.of(new Change(Change.Kind.PLUGIN_UPDATED, "MythicMobs", "5.6", "5.7"));
++
++    private static Regression regression(final boolean flagged) {
++        return new Regression(BOOT, CHANGES, 18.0, 31.0, Map.of("MythicMobs", new double[] {0.8, 4.1}), 1, 3, flagged);
++    }
++
++    @Test
++    void consoleLine() {
++        assertEquals("[SPaper] MSPT has averaged 31 since Tue 14:02 (18 before). That boot updated MythicMobs 5.6 to 5.7, "
++            + "whose own cost went 0.8 to 4.1 ms/tick. See /spaper changes.", ChangesView.consoleLine(regression(true), ZONE));
++    }
++
++    @Test
++    void consoleLineMentionsOtherChanges() {
++        final List<Change> two = List.of(CHANGES.get(0), new Change(Change.Kind.CONFIG_EDITED, "spaper.yml", null, null));
++        final Regression r = new Regression(BOOT, two, 18.0, 31.0, Map.of("MythicMobs", new double[] {0.8, 4.1}), 0, 0, true);
++        assertTrue(ChangesView.consoleLine(r, ZONE).contains("updated MythicMobs 5.6 to 5.7 (and 1 other change), whose own cost"), ChangesView.consoleLine(r, ZONE));
++    }
++
++    @Test
++    void renderFlaggedFirstAndPending() {
++        final BootRecord older = new BootRecord(TUE - 86_400L, "S", "25", List.of(), Map.of());
++        final List<ChangesView.Row> rows = List.of(
++            new ChangesView.Row(older, List.of(new Change(Change.Kind.CONFIG_EDITED, "spaper.yml", null, null)),
++                new Regression(older, List.of(), 18.0, 19.0, Map.of(), 0, 0, false)),
++            new ChangesView.Row(BOOT, CHANGES, regression(true)),
++            new ChangesView.Row(new BootRecord(TUE + 3600L, "S", "25", List.of(), Map.of()), List.of(new Change(Change.Kind.PLUGIN_ADDED, "New", null, "1.0")), null));
++        final List<String> lines = ChangesView.render(rows, ZONE);
++        final String all = String.join("\n", lines);
++        assertTrue(all.indexOf("MythicMobs updated 5.6 to 5.7") < all.indexOf("spaper.yml edited"), all);
++        assertTrue(all.contains("REGRESSION"), all);
++        assertTrue(all.contains("not enough data yet"), all);
++        assertTrue(all.contains("own cost 0.8 -> 4.1 ms/tick"), all);
++    }
++
++    @Test
++    void renderEmpty() {
++        assertEquals(List.of("No changes recorded yet."), ChangesView.render(List.of(), ZONE));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+index 07f82576b4efc5b582464ebd0d4b3ecefba631e1..15dc87428f29bd2aba76565a60bf4b1b1fc18380 100644
+--- a/src/test/java/com/swag617/spaper/data/FakeDataHost.java
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -34,6 +34,11 @@ final class FakeDataHost implements DataHost {
+     @Override public boolean flightRecorderEnabled() { return this.flightRecorder; }
+     @Override public boolean mainThreadIoEnabled() { return false; }
+     @Override public int mainThreadIoThresholdMs() { return 20; }
++    @Override public boolean changeTrackingEnabled() { return false; }
++    @Override public String serverVersion() { return "test"; }
++    @Override public java.util.List<PluginJar> pluginJars() { return java.util.List.of(); }
++    @Override public java.util.List<java.nio.file.Path> configFiles() { return java.util.List.of(); }
++    @Override public java.nio.file.Path serverRoot() { return java.nio.file.Path.of(""); }
+     @Override public int flightRecorderWindowMinutes() { return 5; }
+     @Override public long flightRecorderMaxDiskMb() { return 500L; }
+ }
+diff --git a/src/test/java/com/swag617/spaper/data/RegressionCheckTest.java b/src/test/java/com/swag617/spaper/data/RegressionCheckTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..228f279cd34e9dd020aba124a0cc0b15efa32a2d
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/RegressionCheckTest.java
+@@ -0,0 +1,118 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class RegressionCheckTest {
++    static final long BOOT = 1_800_000_000L;
++    static final BootRecord BOOT_RECORD = new BootRecord(BOOT, "S", "25", List.of(), Map.of());
++    static final List<Change> CHANGES = List.of(new Change(Change.Kind.PLUGIN_UPDATED, "MythicMobs", "5.6", "5.7"));
++
++    static MinuteRecord minute(final long t, final double mspt, final int players, final Map<String, Double> plugins, final int newErrors) {
++        return new MinuteRecord(t, 20.0, mspt, mspt, mspt, 1000, 4000, 0, players, 100, 100, newErrors, false, plugins);
++    }
++
++    /** Minutes in [from, to) at one MSPT, players online unless {@code players} is 0. */
++    static List<MinuteRecord> span(final long from, final long to, final double mspt, final int players, final Map<String, Double> plugins) {
++        final List<MinuteRecord> out = new ArrayList<>();
++        for (long t = from; t < to; t += 60L) {
++            out.add(minute(t, mspt, players, plugins, 0));
++        }
++        return out;
++    }
++
++    private static Optional<Regression> evaluate(final double before, final double after, final long afterSeconds) {
++        final List<MinuteRecord> history = new ArrayList<>(span(BOOT - 7 * 86_400L, BOOT, before, 5, Map.of()));
++        history.addAll(span(BOOT, BOOT + afterSeconds, after, 5, Map.of()));
++        return RegressionCheck.evaluate(BOOT_RECORD, CHANGES, BOOT + afterSeconds, history, BOOT + afterSeconds);
++    }
++
++    @Test
++    void flagsWorseBy25PercentAnd3ms() {
++        final Regression r = evaluate(18.0, 31.0, 86_400L).orElseThrow();
++        assertTrue(r.flagged());
++        assertEquals(18.0, r.beforeMspt(), 1e-9);
++        assertEquals(31.0, r.afterMspt(), 1e-9);
++    }
++
++    @Test
++    void notFlaggedUnderThresholds() {
++        assertFalse(evaluate(18.0, 21.0, 86_400L).orElseThrow().flagged(), "under 25%");
++        assertFalse(evaluate(4.0, 6.0, 86_400L).orElseThrow().flagged(), "over 25% but under 3 ms");
++    }
++
++    @Test
++    void waitsFor24hAnd60Minutes() {
++        assertTrue(evaluate(18.0, 31.0, 23 * 3600L).isEmpty(), "23 h of data");
++        final List<MinuteRecord> history = new ArrayList<>(span(BOOT - 7 * 86_400L, BOOT, 18.0, 5, Map.of()));
++        history.addAll(span(BOOT, BOOT + 1800L, 31.0, 5, Map.of()));
++        history.addAll(span(BOOT + 1800L, BOOT + 86_400L, 31.0, 0, Map.of()));
++        assertTrue(RegressionCheck.evaluate(BOOT_RECORD, CHANGES, BOOT + 86_400L, history, BOOT + 86_400L).isEmpty(), "30 player minutes");
++    }
++
++    @Test
++    void ignoresEmptyServerMinutes() {
++        final List<MinuteRecord> history = new ArrayList<>(span(BOOT - 7 * 86_400L, BOOT, 18.0, 5, Map.of()));
++        history.addAll(span(BOOT - 3 * 86_400L, BOOT - 2 * 86_400L, 80.0, 0, Map.of()));
++        history.addAll(span(BOOT, BOOT + 86_400L, 18.0, 3, Map.of()));
++        history.addAll(span(BOOT, BOOT + 3600L, 80.0, 0, Map.of()));
++        final Regression r = RegressionCheck.evaluate(BOOT_RECORD, CHANGES, BOOT + 86_400L, history, BOOT + 86_400L).orElseThrow();
++        assertEquals(18.0, r.beforeMspt(), 1e-9);
++        assertEquals(18.0, r.afterMspt(), 1e-9);
++        assertFalse(r.flagged());
++    }
++
++    @Test
++    void changedPluginCost() {
++        final List<MinuteRecord> history = new ArrayList<>(span(BOOT - 7 * 86_400L, BOOT, 18.0, 5, Map.of("MythicMobs", 0.8)));
++        history.addAll(span(BOOT, BOOT + 86_400L, 31.0, 5, Map.of("MythicMobs", 4.1)));
++        final Regression r = RegressionCheck.evaluate(BOOT_RECORD, CHANGES, BOOT + 86_400L, history, BOOT + 86_400L).orElseThrow();
++        assertEquals(0.8, r.changedPluginCost().get("MythicMobs")[0], 1e-9);
++        assertEquals(4.1, r.changedPluginCost().get("MythicMobs")[1], 1e-9);
++    }
++
++    @Test
++    void windowEndsAtNextChangeBoot() {
++        final List<MinuteRecord> history = new ArrayList<>(span(BOOT - 7 * 86_400L, BOOT, 18.0, 5, Map.of()));
++        history.addAll(span(BOOT, BOOT + 86_400L, 18.0, 5, Map.of()));
++        history.addAll(span(BOOT + 86_400L, BOOT + 2 * 86_400L, 40.0, 5, Map.of()));
++        final Regression r = RegressionCheck.evaluate(BOOT_RECORD, CHANGES, BOOT + 86_400L, history, BOOT + 2 * 86_400L).orElseThrow();
++        assertEquals(18.0, r.afterMspt(), 1e-9);
++    }
++
++    @Test
++    void newErrorsArePerDayRates() {
++        final List<MinuteRecord> history = new ArrayList<>(span(BOOT - 7 * 86_400L, BOOT, 18.0, 5, Map.of()));
++        history.add(minute(BOOT - 3600L, 18.0, 5, Map.of(), 14));
++        history.addAll(span(BOOT, BOOT + 86_400L, 18.0, 5, Map.of()));
++        history.add(minute(BOOT + 3600L, 18.0, 5, Map.of(), 6));
++        final Regression r = RegressionCheck.evaluate(BOOT_RECORD, CHANGES, BOOT + 86_400L, history, BOOT + 86_400L).orElseThrow();
++        assertEquals(2, r.newErrorsBefore());
++        assertEquals(6, r.newErrorsAfter());
++    }
++
++    @Test
++    void groupsMergeChangesWithin24h() {
++        final BootRecord.PluginEntry mm56 = new BootRecord.PluginEntry("MythicMobs", "5.6", "a");
++        final BootRecord.PluginEntry mm57 = new BootRecord.PluginEntry("MythicMobs", "5.7", "b");
++        final List<BootRecord> boots = List.of(
++            new BootRecord(BOOT - 5 * 86_400L, "S", "25", List.of(mm56), Map.of("spaper.yml", "1")),
++            new BootRecord(BOOT, "S", "25", List.of(mm57), Map.of("spaper.yml", "1")),
++            new BootRecord(BOOT + 3600L, "S", "25", List.of(mm57), Map.of("spaper.yml", "2")),
++            new BootRecord(BOOT + 7200L, "S", "25", List.of(mm57), Map.of("spaper.yml", "2")),
++            new BootRecord(BOOT + 3 * 86_400L, "S", "26", List.of(mm57), Map.of("spaper.yml", "2")));
++        final List<RegressionCheck.Group> groups = RegressionCheck.groups(boots, BOOT + 4 * 86_400L);
++        assertEquals(2, groups.size());
++        assertEquals(BOOT, groups.get(0).boot().t());
++        assertEquals(2, groups.get(0).changes().size(), "the plugin update and the config edit an hour later");
++        assertEquals(BOOT + 3 * 86_400L, groups.get(0).until());
++        assertEquals(BOOT + 4 * 86_400L, groups.get(1).until());
++    }
++}

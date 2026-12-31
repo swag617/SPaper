@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:15:39 -0500
+Subject: [PATCH] Data: plugin cost config
+
+Adds data.plugin-cost.enabled (default true).
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 8c527e59033ebc139f8ddd8f701622d087fa15f2..67785fd57e94831ef0695f277c23a11718e92c13 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -162,6 +162,13 @@ public final class SPaperConfig {
+         dataRetentionDays = Math.max(7, Math.min(30, getInt("data.history.retention-days", 14)));
+     }
+ 
++    // Data: time each plugin's sync event handlers, sync tasks and commands (self time, main thread).
++    public static boolean dataPluginCostEnabled;
++
++    private static void dataPluginCost() {
++        dataPluginCostEnabled = getBoolean("data.plugin-cost.enabled", true);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);

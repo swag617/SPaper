@@ -1,0 +1,1360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:05:23 -0500
+Subject: [PATCH] Data: health history (/spaper history)
+
+Records one health sample per minute (TPS, average/p95/worst tick, memory, GC
+pause time, players, chunks, entities, new error groups) to
+spaper-data/history/YYYY-MM-DD.jsonl, compressing finished days and deleting
+days past data.history.retention-days (7..30, default 14). The main thread only
+updates a few fields per tick and hands the finished minute to a single
+"SPaper Data" daemon thread, which does all sorting, JSON and file I/O.
+/spaper history [1h|24h|7d|30d] shows sparkline rows with the worst moments;
+consoles that cannot print block characters get an ASCII version.
+
+The logic lives in com.swag617.spaper.data behind a DataHost interface (no
+net.minecraft or SPaper config imports) so it can ship as a standalone plugin.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb060a8684f7572ebc4f7085ad9c3a2b070b7295
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -0,0 +1,104 @@
++package com.swag617.spaper;
++
++import com.swag617.spaper.data.Data;
++import com.swag617.spaper.data.DataHost;
++import com.swag617.spaper.monitoring.SPaperHealthSnapshot;
++import java.nio.file.Path;
++import net.minecraft.server.MinecraftServer;
++import org.apache.logging.log4j.LogManager;
++import org.bukkit.Bukkit;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * SPaper's host for the self-contained {@code com.swag617.spaper.data} package, and the
++ * static entry points the Paper and Minecraft hook lines call. Every entry point is a
++ * null check when data collection failed to start, and never lets an exception escape
++ * into the tick loop.
++ */
++@DefaultQualifier(NonNull.class)
++public final class SPaperData implements DataHost {
++    private static volatile @Nullable Data data;
++
++    private SPaperData() {
++    }
++
++    /** Called once, at the start of plugin loading (after diagnostics). */
++    public static void install() {
++        try {
++            data = Data.install(new SPaperData());
++        } catch (final RuntimeException | LinkageError e) {
++            LogManager.getLogger("SPaper").warn("[SPaper] Data collection failed to start; history and incident reports are off", e);
++        }
++    }
++
++    public static void onStartupComplete() {
++        final Data d = data;
++        if (d != null) {
++            try {
++                d.onStartupComplete();
++            } catch (final RuntimeException e) {
++                LogManager.getLogger("SPaper").warn("[SPaper] Data startup hook failed", e);
++            }
++        }
++    }
++
++    public static void onTickEnd(final long tickNanos) {
++        final Data d = data;
++        if (d != null) {
++            try {
++                d.onTickEnd(tickNanos);
++            } catch (final RuntimeException e) {
++                data = null;
++                LogManager.getLogger("SPaper").warn("[SPaper] Data collection stopped after an internal error", e);
++            }
++        }
++    }
++
++    public static void shutdown() {
++        final Data d = data;
++        if (d != null) {
++            try {
++                d.shutdown();
++            } catch (final RuntimeException e) {
++                LogManager.getLogger("SPaper").warn("[SPaper] Data shutdown failed", e);
++            }
++        }
++    }
++
++    @Override
++    public Path dataFolder() {
++        return Path.of("spaper-data").toAbsolutePath();
++    }
++
++    @Override
++    public HealthSample health() {
++        final SPaperHealthSnapshot s = SPaperHealthSnapshot.capture();
++        return new HealthSample(Bukkit.getTPS()[0], s.totalPlayers(), s.totalLoadedChunks(), s.totalEntities());
++    }
++
++    @Override
++    public boolean tickingNormal() {
++        final MinecraftServer server = MinecraftServer.getServer();
++        return !server.isTickPaused()
++            && server.tickRateManager().runsNormally()
++            && !server.tickRateManager().isSprinting()
++            && server.tickRateManager().tickrate() == 20.0F;
++    }
++
++    @Override
++    public void log(final String line) {
++        LogManager.getRootLogger().info(line);
++    }
++
++    @Override
++    public boolean historyEnabled() {
++        return SPaperConfig.dataHistoryEnabled;
++    }
++
++    @Override
++    public int retentionDays() {
++        return SPaperConfig.dataRetentionDays;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 00b9302d645453e96dfcb645fd615a8553cf2cf1..7885849bbaa43418eb1f2b244656ba6f65851530 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -5,6 +5,8 @@ import com.swag617.spaper.compat.CompatFinding;
+ import com.swag617.spaper.compat.CompatKnownIssue;
+ import com.swag617.spaper.compat.CompatPluginReport;
+ import com.swag617.spaper.compat.CompatScanner;
++import com.swag617.spaper.data.Data;
++import com.swag617.spaper.data.HistoryView;
+ import com.swag617.spaper.diagnostics.BootReport;
+ import com.swag617.spaper.diagnostics.Diagnostics;
+ import com.swag617.spaper.diagnostics.ErrorGroup;
+@@ -52,14 +54,15 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".compatcheck", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".errors", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".report", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".history", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -92,6 +95,18 @@ public final class SPaperCommand extends Command {
+             if ("report".startsWith(partial)) {
+                 completions.add("report");
+             }
++            if ("history".startsWith(partial)) {
++                completions.add("history");
++            }
++            return completions;
++        }
++        if (args.length == 2 && args[0].equalsIgnoreCase("history")) {
++            final List<String> completions = new ArrayList<>(4);
++            for (final String range : List.of("1h", "24h", "7d", "30d")) {
++                if (range.startsWith(args[1].toLowerCase(Locale.ROOT))) {
++                    completions.add(range);
++                }
++            }
+             return completions;
+         }
+         return Collections.emptyList();
+@@ -136,10 +151,58 @@ public final class SPaperCommand extends Command {
+             return this.executeReport(sender);
+         }
+ 
++        if (args[0].equalsIgnoreCase("history")) {
++            if (!testPermission(sender, BASE_PERM + ".history")) {
++                return true;
++            }
++            return this.executeHistory(sender, args.length > 1 ? args[1] : "24h");
++        }
++
+         sender.sendMessage(text("Usage: " + this.usageMessage, RED));
+         return false;
+     }
+ 
++    private boolean executeHistory(final CommandSender sender, final String rangeArg) {
++        final Data data = Data.current();
++        if (!SPaperConfig.dataHistoryEnabled || data == null) {
++            sender.sendMessage(text("History is disabled (data.history.enabled in spaper.yml).", RED));
++            return true;
++        }
++        final java.util.Optional<HistoryView.Range> range = HistoryView.Range.parse(rangeArg);
++        if (range.isEmpty()) {
++            sender.sendMessage(text("Usage: /spaper history [1h|24h|7d|30d]", RED));
++            return true;
++        }
++        final long now = System.currentTimeMillis() / 1000L;
++        final List<String> lines = HistoryView.render(data.history().read(now - range.get().seconds(), now), range.get(), now, data.zone(), this.incidentCountSince(now - range.get().seconds()), unicodeOk(sender));
++        sendDataLines(sender, lines);
++        return true;
++    }
++
++    /** Incident count for /spaper history; zero until incident reports exist. */
++    private int incidentCountSince(final long fromEpochSec) {
++        return 0;
++    }
++
++    /** Players always get block characters; the console only when its encoding can print them. */
++    private static boolean unicodeOk(final CommandSender sender) {
++        if (!(sender instanceof org.bukkit.command.ConsoleCommandSender)) {
++            return true;
++        }
++        try {
++            final String encoding = System.getProperty("stdout.encoding", java.nio.charset.Charset.defaultCharset().name());
++            return java.nio.charset.Charset.forName(encoding).newEncoder().canEncode("\u2581\u2588");
++        } catch (final RuntimeException e) {
++            return false;
++        }
++    }
++
++    private static void sendDataLines(final CommandSender sender, final List<String> lines) {
++        for (int i = 0; i < lines.size(); i++) {
++            sender.sendMessage(text(lines.get(i), i == 0 ? GOLD : GRAY));
++        }
++    }
++
+     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
+ 
+     private boolean executeErrors(final CommandSender sender) {
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ee1d2ece40c364d7a67ccb25caa1b802f106596
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -0,0 +1,189 @@
++package com.swag617.spaper.data;
++
++import com.swag617.spaper.diagnostics.Diagnostics;
++import com.swag617.spaper.diagnostics.ErrorGroup;
++import java.lang.management.GarbageCollectorMXBean;
++import java.lang.management.ManagementFactory;
++import java.time.LocalDate;
++import java.time.ZoneId;
++import java.util.Map;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Entry point of the data package. The main thread only calls {@link #onTickEnd(long)}
++ * (field updates, plus one hand-off per minute); everything that touches disk, sorts or
++ * formats runs on the single "SPaper Data" daemon thread.
++ */
++@DefaultQualifier(NonNull.class)
++public final class Data {
++    private static final Logger LOGGER = LogManager.getLogger("SPaper");
++    private static final long MB = 1024L * 1024L;
++    private static volatile @Nullable Data current;
++
++    private final DataHost host;
++    private final ZoneId zone = ZoneId.systemDefault();
++    private final ScheduledExecutorService executor;
++    private final HistoryStore history;
++    private final MinuteAccumulator accumulator = new MinuteAccumulator();
++
++    // main thread only
++    private @Nullable Thread mainThread;
++    private long currentMinute;
++
++    // data thread only
++    private long lastGcTotal = -1L;
++    private @Nullable LocalDate lastAppendDate;
++
++    private Data(final DataHost host) {
++        this.host = host;
++        this.history = new HistoryStore(host.dataFolder().resolve("history"), this.zone);
++        this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
++            final Thread t = new Thread(r, "SPaper Data");
++            t.setDaemon(true);
++            return t;
++        });
++    }
++
++    public static synchronized Data install(final DataHost host) {
++        final Data existing = current;
++        if (existing != null) {
++            return existing;
++        }
++        final Data data = new Data(host);
++        data.executor.scheduleAtFixedRate(() -> data.safely("history maintenance",
++            () -> data.history.maintain(LocalDate.now(data.zone), host.retentionDays())), 0L, 24L, TimeUnit.HOURS);
++        current = data;
++        return data;
++    }
++
++    public static @Nullable Data current() {
++        return current;
++    }
++
++    public HistoryStore history() {
++        return this.history;
++    }
++
++    public ZoneId zone() {
++        return this.zone;
++    }
++
++    /** Main thread, once, right after the "Done" line. */
++    public void onStartupComplete() {
++    }
++
++    /** Main thread, after every tick, with that tick's duration. */
++    public void onTickEnd(final long tickNanos) {
++        if (this.mainThread == null) {
++            this.mainThread = Thread.currentThread();
++        }
++        if (!this.host.historyEnabled()) {
++            return;
++        }
++        this.accumulator.onTick(tickNanos, this.host.tickingNormal());
++        final long minute = System.currentTimeMillis() / 60_000L;
++        if (this.currentMinute == 0L) {
++            this.currentMinute = minute;
++        } else if (minute != this.currentMinute) {
++            this.handOffMinute(this.currentMinute * 60L);
++            this.currentMinute = minute;
++        }
++    }
++
++    private void handOffMinute(final long minuteStartSec) {
++        final MinuteAccumulator.RawMinute raw = this.accumulator.drain();
++        if (raw.count() == 0) {
++            return;
++        }
++        final DataHost.HealthSample health = this.host.health();
++        this.submit("history", () -> this.writeMinute(minuteStartSec, raw, health, Map.of()));
++    }
++
++    /** Main thread, at the start of server shutdown: writes the partial minute and stops the data thread. */
++    public void shutdown() {
++        if (this.host.historyEnabled() && this.currentMinute != 0L) {
++            this.handOffMinute(this.currentMinute * 60L);
++        }
++        this.executor.shutdown();
++        try {
++            this.executor.awaitTermination(5L, TimeUnit.SECONDS);
++        } catch (final InterruptedException e) {
++            Thread.currentThread().interrupt();
++        }
++    }
++
++    // ---- data thread ----
++
++    private void writeMinute(final long minuteStartSec, final MinuteAccumulator.RawMinute raw, final DataHost.HealthSample health,
++                             final Map<String, Double> plugins) {
++        final TickStats stats = TickStats.of(raw);
++        final Runtime rt = Runtime.getRuntime();
++        final MinuteRecord record = new MinuteRecord(
++            minuteStartSec,
++            round2(health.tps()), round2(stats.avgMs()), round2(stats.p95Ms()), round2(stats.worstMs()),
++            (rt.totalMemory() - rt.freeMemory()) / MB, rt.maxMemory() / MB, this.gcDeltaMillis(),
++            health.players(), health.chunks(), health.entities(),
++            newErrorsIn(minuteStartSec), raw.paused(), plugins);
++        final LocalDate date = this.history.dateOf(minuteStartSec);
++        this.history.append(record);
++        if (this.lastAppendDate != null && !date.equals(this.lastAppendDate)) {
++            this.history.maintain(date, this.host.retentionDays());
++        }
++        this.lastAppendDate = date;
++    }
++
++    /** GC pause time since the last call; collectors that report concurrent cycles rather than pauses are skipped. */
++    private long gcDeltaMillis() {
++        long total = 0L;
++        for (final GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
++            final String name = gc.getName();
++            if (name.contains("Concurrent") || name.contains("Cycles")) {
++                continue;
++            }
++            total += Math.max(0L, gc.getCollectionTime());
++        }
++        final long delta = this.lastGcTotal < 0L ? 0L : Math.max(0L, total - this.lastGcTotal);
++        this.lastGcTotal = total;
++        return delta;
++    }
++
++    private static int newErrorsIn(final long minuteStartSec) {
++        final Diagnostics diagnostics = Diagnostics.current();
++        if (diagnostics == null) {
++            return 0;
++        }
++        final long from = minuteStartSec * 1000L;
++        int count = 0;
++        for (final ErrorGroup group : diagnostics.groups().all()) {
++            if (group.firstSeenMillis() >= from && group.firstSeenMillis() < from + 60_000L) {
++                count++;
++            }
++        }
++        return count;
++    }
++
++    static double round2(final double v) {
++        return Math.round(v * 100.0) / 100.0;
++    }
++
++    void submit(final String what, final Runnable job) {
++        if (!this.executor.isShutdown()) {
++            this.executor.execute(() -> this.safely(what, job));
++        }
++    }
++
++    private void safely(final String what, final Runnable job) {
++        try {
++            job.run();
++        } catch (final RuntimeException e) {
++            LOGGER.warn("[SPaper] Data: {} failed", what, e);
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d216792d342b61617cbd964de227e21caf7067c0
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -0,0 +1,34 @@
++package com.swag617.spaper.data;
++
++import java.nio.file.Path;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Everything server-specific the {@code data} package needs. SPaper implements this in
++ * {@code com.swag617.spaper.SPaperData}; a standalone plugin would implement it from the
++ * public API. Methods marked main thread are only called from the server thread.
++ */
++@DefaultQualifier(NonNull.class)
++public interface DataHost {
++
++    /** Where history, incidents and boot records live ({@code spaper-data/}). */
++    Path dataFolder();
++
++    /** Main thread. A cheap, possibly cached, snapshot of server-wide counts. */
++    HealthSample health();
++
++    /** Main thread. False while the server is paused when empty, frozen, sprinting, or at a tick rate other than 20. */
++    boolean tickingNormal();
++
++    /** Prints one line to the console (and log). Never called from the main thread for anything but rare notices. */
++    void log(String line);
++
++    boolean historyEnabled();
++
++    /** Clamped to 7..30 by the core anyway. */
++    int retentionDays();
++
++    record HealthSample(double tps, int players, int chunks, int entities) {
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/HistoryStore.java b/src/main/java/com/swag617/spaper/data/HistoryStore.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e0d691fbae29cec3c2c42e1772d1d77dc177324
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/HistoryStore.java
+@@ -0,0 +1,164 @@
++package com.swag617.spaper.data;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.io.UncheckedIOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.DirectoryStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.time.ZoneId;
++import java.time.format.DateTimeParseException;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.Deque;
++import java.util.List;
++import java.util.Optional;
++import java.util.zip.GZIPInputStream;
++import java.util.zip.GZIPOutputStream;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Health history on disk: one JSON Lines file per local day ({@code YYYY-MM-DD.jsonl}),
++ * compressed to {@code .jsonl.gz} once the day is over. Not thread-safe by itself; the
++ * data thread is its only writer. Reads tolerate a half-written last line.
++ */
++@DefaultQualifier(NonNull.class)
++public final class HistoryStore {
++    public static final int RECENT_CAPACITY = 120;
++    private static final String PLAIN = ".jsonl";
++    private static final String GZIP = ".jsonl.gz";
++
++    private final Path dir;
++    private final ZoneId zone;
++    private final Deque<MinuteRecord> recent = new ArrayDeque<>();
++
++    public HistoryStore(final Path dir, final ZoneId zone) {
++        this.dir = dir;
++        this.zone = zone;
++    }
++
++    public ZoneId zone() {
++        return this.zone;
++    }
++
++    public LocalDate dateOf(final long epochSec) {
++        return Instant.ofEpochSecond(epochSec).atZone(this.zone).toLocalDate();
++    }
++
++    public synchronized void append(final MinuteRecord r) {
++        try {
++            Files.createDirectories(this.dir);
++            Files.writeString(this.dir.resolve(this.dateOf(r.t()) + PLAIN), r.toJson() + "\n", StandardCharsets.UTF_8,
++                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
++        } catch (final IOException e) {
++            throw new UncheckedIOException(e);
++        }
++        this.recent.addLast(r);
++        while (this.recent.size() > RECENT_CAPACITY) {
++            this.recent.removeFirst();
++        }
++    }
++
++    /** The last {@code minutes} records appended by this process, oldest first. */
++    public synchronized List<MinuteRecord> recent(final int minutes) {
++        final List<MinuteRecord> all = new ArrayList<>(this.recent);
++        return List.copyOf(all.subList(Math.max(0, all.size() - minutes), all.size()));
++    }
++
++    /** Records with {@code from <= t <= to}, oldest first. */
++    public synchronized List<MinuteRecord> read(final long fromEpochSec, final long toEpochSec) {
++        final List<MinuteRecord> out = new ArrayList<>();
++        for (LocalDate d = this.dateOf(fromEpochSec); !d.isAfter(this.dateOf(toEpochSec)); d = d.plusDays(1)) {
++            for (final Path file : List.of(this.dir.resolve(d + GZIP), this.dir.resolve(d + PLAIN))) {
++                for (final String line : readLines(file)) {
++                    MinuteRecord.fromJson(line).filter(r -> r.t() >= fromEpochSec && r.t() <= toEpochSec).ifPresent(out::add);
++                }
++            }
++        }
++        out.sort(Comparator.comparingLong(MinuteRecord::t));
++        return out;
++    }
++
++    /** Compresses every finished day and deletes days older than {@code retentionDays} (clamped to 7..30). */
++    public synchronized void maintain(final LocalDate today, final int retentionDays) {
++        final LocalDate cutoff = today.minusDays(Math.max(7, Math.min(30, retentionDays)));
++        if (!Files.isDirectory(this.dir)) {
++            return;
++        }
++        try (DirectoryStream<Path> files = Files.newDirectoryStream(this.dir)) {
++            for (final Path file : files) {
++                final Optional<LocalDate> date = dateOfFile(file);
++                if (date.isEmpty()) {
++                    continue;
++                }
++                if (date.get().isBefore(cutoff)) {
++                    Files.deleteIfExists(file);
++                } else if (date.get().isBefore(today) && file.getFileName().toString().endsWith(PLAIN)) {
++                    this.compress(file, this.dir.resolve(date.get() + GZIP));
++                }
++            }
++        } catch (final IOException e) {
++            throw new UncheckedIOException(e);
++        }
++    }
++
++    private void compress(final Path plain, final Path gz) throws IOException {
++        final List<String> lines = new ArrayList<>(readLines(gz));
++        lines.addAll(readLines(plain));
++        final Path tmp = gz.resolveSibling(gz.getFileName() + ".tmp");
++        try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(tmp))) {
++            for (final String line : lines) {
++                out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
++            }
++        }
++        Files.move(tmp, gz, StandardCopyOption.REPLACE_EXISTING);
++        Files.delete(plain);
++    }
++
++    static Optional<LocalDate> dateOfFile(final Path file) {
++        final String name = file.getFileName().toString();
++        final String stem;
++        if (name.endsWith(GZIP)) {
++            stem = name.substring(0, name.length() - GZIP.length());
++        } else if (name.endsWith(PLAIN)) {
++            stem = name.substring(0, name.length() - PLAIN.length());
++        } else {
++            return Optional.empty();
++        }
++        try {
++            return Optional.of(LocalDate.parse(stem));
++        } catch (final DateTimeParseException e) {
++            return Optional.empty();
++        }
++    }
++
++    private static List<String> readLines(final Path file) {
++        if (!Files.isRegularFile(file)) {
++            return List.of();
++        }
++        final List<String> lines = new ArrayList<>();
++        try (InputStream raw = Files.newInputStream(file);
++             InputStream in = file.getFileName().toString().endsWith(GZIP) ? new GZIPInputStream(raw) : raw;
++             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
++            String line;
++            while ((line = reader.readLine()) != null) {
++                if (!line.isBlank()) {
++                    lines.add(line);
++                }
++            }
++        } catch (final IOException e) {
++            // A truncated .gz (crash mid-compress) keeps whatever was read before the damage.
++        }
++        return lines;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/HistoryView.java b/src/main/java/com/swag617/spaper/data/HistoryView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..78834efa1deb11b1ac1dcdae6d92d0784be95ff6
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/HistoryView.java
+@@ -0,0 +1,121 @@
++package com.swag617.spaper.data;
++
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Optional;
++import java.util.function.ToDoubleFunction;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Renders {@code /spaper history} as sparkline rows. */
++@DefaultQualifier(NonNull.class)
++public final class HistoryView {
++
++    public enum Range {
++        H1("1h", 3600L, 30, "2m", "HH:mm"),
++        H24("24h", 86400L, 24, "1h", "HH:mm"),
++        D7("7d", 7 * 86400L, 28, "6h", "EEE HH:mm"),
++        D30("30d", 30 * 86400L, 30, "1d", "MMM d HH:mm");
++
++        final String label;
++        final long seconds;
++        final int bars;
++        final String barLabel;
++        final DateTimeFormatter when;
++
++        Range(final String label, final long seconds, final int bars, final String barLabel, final String whenPattern) {
++            this.label = label;
++            this.seconds = seconds;
++            this.bars = bars;
++            this.barLabel = barLabel;
++            this.when = DateTimeFormatter.ofPattern(whenPattern, Locale.ROOT);
++        }
++
++        public long seconds() {
++            return this.seconds;
++        }
++
++        public static Optional<Range> parse(final String text) {
++            for (final Range r : values()) {
++                if (r.label.equalsIgnoreCase(text)) {
++                    return Optional.of(r);
++                }
++            }
++            return Optional.empty();
++        }
++    }
++
++    private HistoryView() {
++    }
++
++    public static List<String> render(final List<MinuteRecord> records, final Range range, final long nowEpochSec, final ZoneId zone, final int incidentCount) {
++        return render(records, range, nowEpochSec, zone, incidentCount, true);
++    }
++
++    /** {@code unicode} false renders the bars with ASCII, for consoles that can't print block characters. */
++    public static List<String> render(final List<MinuteRecord> records, final Range range, final long nowEpochSec, final ZoneId zone,
++                                      final int incidentCount, final boolean unicode) {
++        final List<String> lines = new ArrayList<>();
++        lines.add("Health, last " + range.label + " (one bar = " + range.barLabel + ")");
++        final long start = nowEpochSec - range.seconds;
++        final List<MinuteRecord> inRange = records.stream().filter(r -> r.t() >= start && r.t() < nowEpochSec).toList();
++        if (inRange.isEmpty()) {
++            lines.add("No history recorded in this range yet.");
++            return lines;
++        }
++        final long bucket = range.seconds / range.bars;
++        final MinuteRecord worstMspt = inRange.stream().max(Comparator.comparingDouble(MinuteRecord::msptAvg)).orElseThrow();
++        final MinuteRecord lowTps = inRange.stream().min(Comparator.comparingDouble(MinuteRecord::tps)).orElseThrow();
++        final MinuteRecord peakPlayers = inRange.stream().max(Comparator.comparingInt(MinuteRecord::players)).orElseThrow();
++        final MinuteRecord peakMem = inRange.stream().max(Comparator.comparingLong(MinuteRecord::memUsedMb)).orElseThrow();
++        final long memMax = inRange.stream().mapToLong(MinuteRecord::memMaxMb).max().orElse(0L);
++        final double avgMspt = inRange.stream().mapToDouble(MinuteRecord::msptAvg).average().orElse(0.0);
++
++        lines.add(row("MSPT", bars(unicode, inRange, start, bucket, range.bars, MinuteRecord::msptAvg, false),
++            "avg " + one(avgMspt) + ", worst minute " + one(worstMspt.msptAvg()) + " at " + when(worstMspt, range, zone)));
++        lines.add(row("TPS", bars(unicode, inRange, start, bucket, range.bars, MinuteRecord::tps, false),
++            "low " + one(lowTps.tps()) + " at " + when(lowTps, range, zone)));
++        lines.add(row("Players", bars(unicode, inRange, start, bucket, range.bars, r -> r.players(), true),
++            "peak " + peakPlayers.players() + " at " + when(peakPlayers, range, zone)));
++        lines.add(row("Memory", bars(unicode, inRange, start, bucket, range.bars, r -> r.memUsedMb(), true),
++            "peak " + one(peakMem.memUsedMb() / 1024.0) + " / " + one(memMax / 1024.0) + " GB"));
++        if (incidentCount > 0) {
++            lines.add(incidentCount + (incidentCount == 1 ? " incident" : " incidents") + " in this range: /spaper incidents");
++        }
++        return lines;
++    }
++
++    private static String bars(final boolean unicode, final List<MinuteRecord> records, final long start, final long bucket, final int count,
++                               final ToDoubleFunction<MinuteRecord> value, final boolean useMax) {
++        final double[] sums = new double[count];
++        final int[] counts = new int[count];
++        final double[] values = new double[count];
++        for (final MinuteRecord r : records) {
++            final int i = (int) Math.min(count - 1, (r.t() - start) / bucket);
++            final double v = value.applyAsDouble(r);
++            sums[i] = useMax ? (counts[i] == 0 ? v : Math.max(sums[i], v)) : sums[i] + v;
++            counts[i]++;
++        }
++        for (int i = 0; i < count; i++) {
++            values[i] = counts[i] == 0 ? Double.NaN : (useMax ? sums[i] : sums[i] / counts[i]);
++        }
++        return unicode ? Sparkline.render(values) : Sparkline.renderAscii(values);
++    }
++
++    private static String row(final String label, final String spark, final String text) {
++        return " " + String.format(Locale.ROOT, "%-8s", label) + " " + spark + "  " + text;
++    }
++
++    private static String when(final MinuteRecord r, final Range range, final ZoneId zone) {
++        return range.when.format(Instant.ofEpochSecond(r.t()).atZone(zone));
++    }
++
++    static String one(final double v) {
++        return String.format(Locale.ROOT, "%.1f", v);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/MinuteAccumulator.java b/src/main/java/com/swag617/spaper/data/MinuteAccumulator.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..931141d259c00e6c6e42c29760ad440e971263a6
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/MinuteAccumulator.java
+@@ -0,0 +1,55 @@
++package com.swag617.spaper.data;
++
++import java.util.Arrays;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Collects the current minute's tick durations on the main thread. Every call is a
++ * few field writes; sorting and statistics happen later, on the data thread, from the
++ * {@link RawMinute} handed over at the minute boundary. Ticks past {@link #MAX_SAMPLES}
++ * (only possible if a minute somehow sees more than 4096 ticks) are still counted in
++ * the total, the sum and the worst tick, they just aren't kept for the percentile.
++ */
++@DefaultQualifier(NonNull.class)
++public final class MinuteAccumulator {
++    public static final int MAX_SAMPLES = 4096;
++
++    private long[] samples = new long[1300];
++    private int count;
++    private long sumNanos;
++    private long worstNanos;
++    private boolean paused;
++
++    /** One tick finished; {@code normal} is false while the server is paused, frozen, sprinting or at a custom tick rate. */
++    public void onTick(final long tickNanos, final boolean normal) {
++        if (this.count < MAX_SAMPLES) {
++            if (this.count == this.samples.length) {
++                this.samples = Arrays.copyOf(this.samples, Math.min(MAX_SAMPLES, this.samples.length * 2));
++            }
++            this.samples[this.count] = tickNanos;
++        }
++        this.count++;
++        this.sumNanos += tickNanos;
++        if (tickNanos > this.worstNanos) {
++            this.worstNanos = tickNanos;
++        }
++        if (!normal) {
++            this.paused = true;
++        }
++    }
++
++    /** Hands over the minute so far and starts a new one. */
++    public RawMinute drain() {
++        final RawMinute raw = new RawMinute(Arrays.copyOf(this.samples, Math.min(this.count, MAX_SAMPLES)), this.count, this.sumNanos, this.worstNanos, this.paused);
++        this.count = 0;
++        this.sumNanos = 0L;
++        this.worstNanos = 0L;
++        this.paused = false;
++        return raw;
++    }
++
++    /** {@code tickNanos} holds at most {@link #MAX_SAMPLES} ticks; {@code count}, {@code sumNanos} and {@code worstNanos} cover every tick. */
++    public record RawMinute(long[] tickNanos, int count, long sumNanos, long worstNanos, boolean paused) {
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/MinuteRecord.java b/src/main/java/com/swag617/spaper/data/MinuteRecord.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..55ab489070946b11fab0398cecc6a499fc530e7a
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/MinuteRecord.java
+@@ -0,0 +1,91 @@
++package com.swag617.spaper.data;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * One minute of server health, stored as one line of JSON. {@code t} is the start of
++ * the minute in epoch seconds. {@code newErrors} counts Stage 1 error groups first seen
++ * in that minute. {@code plugins} holds the most expensive plugins' ms/tick (filled by
++ * plugin cost tracking; empty when that is off).
++ */
++@DefaultQualifier(NonNull.class)
++public record MinuteRecord(
++    long t,
++    double tps,
++    double msptAvg,
++    double msptP95,
++    double worstTickMs,
++    long memUsedMb,
++    long memMaxMb,
++    long gcMs,
++    int players,
++    int chunks,
++    int entities,
++    int newErrors,
++    boolean paused,
++    Map<String, Double> plugins
++) {
++    public MinuteRecord {
++        plugins = Map.copyOf(plugins);
++    }
++
++    public String toJson() {
++        final JsonObject o = new JsonObject();
++        o.addProperty("t", this.t);
++        o.addProperty("tps", this.tps);
++        o.addProperty("msptAvg", this.msptAvg);
++        o.addProperty("msptP95", this.msptP95);
++        o.addProperty("worstTickMs", this.worstTickMs);
++        o.addProperty("memUsedMb", this.memUsedMb);
++        o.addProperty("memMaxMb", this.memMaxMb);
++        o.addProperty("gcMs", this.gcMs);
++        o.addProperty("players", this.players);
++        o.addProperty("chunks", this.chunks);
++        o.addProperty("entities", this.entities);
++        o.addProperty("newErrors", this.newErrors);
++        o.addProperty("paused", this.paused);
++        final JsonObject p = new JsonObject();
++        this.plugins.entrySet().stream()
++            .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
++            .forEach(e -> p.addProperty(e.getKey(), e.getValue()));
++        o.add("plugins", p);
++        return o.toString();
++    }
++
++    /** Empty when the line is not a complete record (a crash can leave a half-written last line). */
++    public static Optional<MinuteRecord> fromJson(final String line) {
++        try {
++            final JsonObject o = JsonParser.parseString(line).getAsJsonObject();
++            if (!o.has("t")) {
++                return Optional.empty();
++            }
++            final Map<String, Double> plugins = new LinkedHashMap<>();
++            if (o.has("plugins") && o.get("plugins").isJsonObject()) {
++                for (final Map.Entry<String, JsonElement> e : o.getAsJsonObject("plugins").entrySet()) {
++                    plugins.put(e.getKey(), e.getValue().getAsDouble());
++                }
++            }
++            return Optional.of(new MinuteRecord(
++                o.get("t").getAsLong(),
++                num(o, "tps"), num(o, "msptAvg"), num(o, "msptP95"), num(o, "worstTickMs"),
++                (long) num(o, "memUsedMb"), (long) num(o, "memMaxMb"), (long) num(o, "gcMs"),
++                (int) num(o, "players"), (int) num(o, "chunks"), (int) num(o, "entities"), (int) num(o, "newErrors"),
++                o.has("paused") && o.get("paused").getAsBoolean(),
++                plugins
++            ));
++        } catch (final RuntimeException e) {
++            return Optional.empty();
++        }
++    }
++
++    private static double num(final JsonObject o, final String key) {
++        return o.has(key) ? o.get(key).getAsDouble() : 0.0;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/Sparkline.java b/src/main/java/com/swag617/spaper/data/Sparkline.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d042b416037a07c13c978af7083be57e1281ac82
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/Sparkline.java
+@@ -0,0 +1,46 @@
++package com.swag617.spaper.data;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Text sparklines with the eight block characters; NaN means "no data" and renders as a space. */
++@DefaultQualifier(NonNull.class)
++public final class Sparkline {
++    private static final char[] LEVELS = {'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'};
++    /** For consoles whose encoding has no block characters (Windows code pages print them as '?'). */
++    private static final char[] ASCII_LEVELS = {'_', '.', '-', ':', '=', '+', '*', '#'};
++
++    private Sparkline() {
++    }
++
++    public static String render(final double[] values) {
++        return render(values, LEVELS);
++    }
++
++    public static String renderAscii(final double[] values) {
++        return render(values, ASCII_LEVELS);
++    }
++
++    private static String render(final double[] values, final char[] levels) {
++        double min = Double.POSITIVE_INFINITY;
++        double max = Double.NEGATIVE_INFINITY;
++        for (final double v : values) {
++            if (!Double.isNaN(v)) {
++                min = Math.min(min, v);
++                max = Math.max(max, v);
++            }
++        }
++        final StringBuilder out = new StringBuilder(values.length);
++        for (final double v : values) {
++            if (Double.isNaN(v)) {
++                out.append(' ');
++            } else if (max - min < 1e-9) {
++                out.append(levels[3]);
++            } else {
++                final int level = (int) Math.round((v - min) / (max - min) * (levels.length - 1));
++                out.append(levels[Math.max(0, Math.min(levels.length - 1, level))]);
++            }
++        }
++        return out.toString();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/TickStats.java b/src/main/java/com/swag617/spaper/data/TickStats.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1419375f608c333a832d0cb39e2423a063de63d4
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/TickStats.java
+@@ -0,0 +1,25 @@
++package com.swag617.spaper.data;
++
++import java.util.Arrays;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Statistics for one minute of ticks; the 95th percentile uses the nearest-rank method. */
++@DefaultQualifier(NonNull.class)
++public record TickStats(int ticks, double avgMs, double p95Ms, double worstMs) {
++    private static final double NANOS_PER_MS = 1_000_000.0;
++
++    public static TickStats of(final MinuteAccumulator.RawMinute raw) {
++        if (raw.count() == 0) {
++            return new TickStats(0, 0.0, 0.0, 0.0);
++        }
++        final long[] sorted = raw.tickNanos().clone();
++        Arrays.sort(sorted);
++        double p95 = 0.0;
++        if (sorted.length > 0) {
++            final int rank = (int) Math.ceil(0.95 * sorted.length);
++            p95 = sorted[Math.max(0, rank - 1)] / NANOS_PER_MS;
++        }
++        return new TickStats(raw.count(), raw.sumNanos() / NANOS_PER_MS / raw.count(), p95, raw.worstNanos() / NANOS_PER_MS);
++    }
++}
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 2c19c0a42f0b49a0896d41881850b4f46120cf95..dc51aef8b0c8b857363ddab4e2609f89da62349e 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -547,6 +547,7 @@ public final class CraftServer implements Server {
+ 
+     public void loadPlugins() {
+         com.swag617.spaper.SPaperDiagnostics.install(); // SPaper - diagnostics (exception grouping on the live console)
++        com.swag617.spaper.SPaperData.install(); // SPaper - data (history, plugin cost, incidents)
+         io.papermc.paper.plugin.entrypoint.LaunchEntryPointHandler.INSTANCE.enter(io.papermc.paper.plugin.entrypoint.Entrypoint.PLUGIN); // Paper - replace implementation
+     }
+ 
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..36beb0cac88fd4f6259bd4a231a3c1dc7a48aa40
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -0,0 +1,26 @@
++package com.swag617.spaper.data;
++
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
++
++/** Mutable test host; fields are public so tests can flip them. */
++final class FakeDataHost implements DataHost {
++    Path folder;
++    HealthSample health = new HealthSample(20.0, 0, 0, 0);
++    boolean normal = true;
++    boolean history = true;
++    int retention = 14;
++    final List<String> logged = new ArrayList<>();
++
++    FakeDataHost(final Path folder) {
++        this.folder = folder;
++    }
++
++    @Override public Path dataFolder() { return this.folder; }
++    @Override public HealthSample health() { return this.health; }
++    @Override public boolean tickingNormal() { return this.normal; }
++    @Override public synchronized void log(final String line) { this.logged.add(line); }
++    @Override public boolean historyEnabled() { return this.history; }
++    @Override public int retentionDays() { return this.retention; }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/HistoryStoreTest.java b/src/test/java/com/swag617/spaper/data/HistoryStoreTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..60d420afe5f67c75033dbf6ea842d63674d84e5b
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/HistoryStoreTest.java
+@@ -0,0 +1,93 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class HistoryStoreTest {
++    private static final ZoneId ZONE = ZoneId.of("UTC");
++
++    static long at(final String localDateTime) {
++        return LocalDateTime.parse(localDateTime).atZone(ZONE).toEpochSecond();
++    }
++
++    static MinuteRecord record(final long t, final double mspt) {
++        return new MinuteRecord(t, 19.98, mspt, mspt * 2, mspt * 3, 4096, 8192, 12, 5, 900, 1500, 1, false, Map.of("SwagCore", 1.25));
++    }
++
++    @Test
++    void appendThenRead(@TempDir final Path dir) {
++        final HistoryStore store = new HistoryStore(dir, ZONE);
++        final MinuteRecord a = record(at("2026-12-30T10:00:00"), 12.5);
++        final MinuteRecord b = new MinuteRecord(at("2026-12-30T10:01:00"), 20.0, 3.0, 4.0, 5.0, 1, 2, 0, 0, 0, 0, 0, true, Map.of());
++        store.append(a);
++        store.append(b);
++        assertEquals(List.of(a, b), store.read(a.t(), b.t()));
++        assertEquals(List.of(a, b), store.recent(5));
++        assertEquals(List.of(b), store.recent(1));
++    }
++
++    @Test
++    void dayRolloverCompressesYesterday(@TempDir final Path dir) {
++        final HistoryStore store = new HistoryStore(dir, ZONE);
++        final MinuteRecord late = record(at("2026-12-29T23:59:00"), 10);
++        final MinuteRecord early = record(at("2026-12-30T00:00:00"), 11);
++        store.append(late);
++        store.append(early);
++        assertTrue(Files.exists(dir.resolve("2026-12-29.jsonl")));
++        assertTrue(Files.exists(dir.resolve("2026-12-30.jsonl")));
++        store.maintain(LocalDate.of(2026, 12, 30), 14);
++        assertTrue(Files.exists(dir.resolve("2026-12-29.jsonl.gz")));
++        assertFalse(Files.exists(dir.resolve("2026-12-29.jsonl")));
++        assertTrue(Files.exists(dir.resolve("2026-12-30.jsonl")));
++        assertEquals(List.of(late, early), new HistoryStore(dir, ZONE).read(late.t(), early.t()));
++    }
++
++    @Test
++    void retentionDeletesOldDays(@TempDir final Path dir) throws IOException {
++        Files.writeString(dir.resolve("2026-12-01.jsonl"), record(at("2026-12-01T00:00:00"), 1).toJson() + "\n");
++        Files.writeString(dir.resolve("2026-12-20.jsonl"), record(at("2026-12-20T00:00:00"), 1).toJson() + "\n");
++        new HistoryStore(dir, ZONE).maintain(LocalDate.of(2026, 12, 30), 14);
++        assertFalse(Files.exists(dir.resolve("2026-12-01.jsonl")));
++        assertFalse(Files.exists(dir.resolve("2026-12-01.jsonl.gz")));
++        assertTrue(Files.exists(dir.resolve("2026-12-20.jsonl.gz")));
++    }
++
++    @Test
++    void truncatedLastLineIsSkipped(@TempDir final Path dir) throws IOException {
++        final MinuteRecord a = record(at("2026-12-30T10:00:00"), 12.5);
++        Files.writeString(dir.resolve("2026-12-30.jsonl"), a.toJson() + "\n{\"t\":17");
++        assertEquals(List.of(a), new HistoryStore(dir, ZONE).read(a.t() - 60, a.t() + 600));
++    }
++
++    @Test
++    void appendAfterCompressionStillReadable(@TempDir final Path dir) {
++        final HistoryStore store = new HistoryStore(dir, ZONE);
++        final MinuteRecord a = record(at("2026-12-29T23:58:00"), 10);
++        final MinuteRecord b = record(at("2026-12-29T23:59:00"), 11);
++        store.append(a);
++        store.maintain(LocalDate.of(2026, 12, 30), 14);
++        store.append(b);
++        store.maintain(LocalDate.of(2026, 12, 30), 14);
++        assertEquals(List.of(a, b), new HistoryStore(dir, ZONE).read(a.t(), b.t()));
++    }
++
++    @Test
++    void jsonRoundTripAndBadLines() {
++        final MinuteRecord a = record(at("2026-12-30T10:00:00"), 12.5);
++        assertEquals(a, MinuteRecord.fromJson(a.toJson()).orElseThrow());
++        assertTrue(MinuteRecord.fromJson("not json").isEmpty());
++        assertTrue(MinuteRecord.fromJson("{\"tps\":20}").isEmpty());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/HistoryViewTest.java b/src/test/java/com/swag617/spaper/data/HistoryViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce1aa45279ac94e031983e5c2225ffc71c96abf1
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/HistoryViewTest.java
+@@ -0,0 +1,68 @@
++package com.swag617.spaper.data;
++
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class HistoryViewTest {
++    private static final ZoneId ZONE = ZoneId.of("UTC");
++
++    private static List<MinuteRecord> day(final long now) {
++        final long spike = LocalDateTime.parse("2026-12-30T03:14:00").atZone(ZONE).toEpochSecond();
++        final List<MinuteRecord> records = new ArrayList<>();
++        for (int i = 0; i < 1440; i++) {
++            final long t = now - 86400 + i * 60L;
++            final double mspt = t == spike ? 96.4 : 10.0;
++            records.add(new MinuteRecord(t, t == spike ? 11.8 : 20.0, mspt, mspt, mspt, 2048, 8192, 0, t == spike ? 23 : 3, 500, 800, 0, false, Map.of()));
++        }
++        return records;
++    }
++
++    @Test
++    void render24h() {
++        final long now = LocalDateTime.parse("2026-12-30T12:00:00").atZone(ZONE).toEpochSecond();
++        final List<String> lines = HistoryView.render(day(now), HistoryView.Range.H24, now, ZONE, 2);
++        assertEquals("Health, last 24h (one bar = 1h)", lines.get(0));
++        assertTrue(lines.stream().anyMatch(l -> l.startsWith(" MSPT") && l.contains("worst minute 96.4 at 03:14")), String.join("\n", lines));
++        assertTrue(lines.stream().anyMatch(l -> l.startsWith(" TPS") && l.contains("low 11.8 at 03:14")), String.join("\n", lines));
++        assertTrue(lines.stream().anyMatch(l -> l.startsWith(" Players") && l.contains("peak 23 at 03:14")), String.join("\n", lines));
++        assertTrue(lines.stream().anyMatch(l -> l.startsWith(" Memory")), String.join("\n", lines));
++        assertEquals("2 incidents in this range: /spaper incidents", lines.get(lines.size() - 1));
++    }
++
++    @Test
++    void noIncidentLineWhenZero() {
++        final long now = LocalDateTime.parse("2026-12-30T12:00:00").atZone(ZONE).toEpochSecond();
++        final List<String> lines = HistoryView.render(day(now), HistoryView.Range.H24, now, ZONE, 0);
++        assertFalse(lines.get(lines.size() - 1).contains("incident"));
++    }
++
++    @Test
++    void emptyRange() {
++        final List<String> lines = HistoryView.render(List.of(), HistoryView.Range.H1, 1_000_000L, ZONE, 0);
++        assertEquals(List.of("Health, last 1h (one bar = 2m)", "No history recorded in this range yet."), lines);
++    }
++
++    @Test
++    void parseRange() {
++        assertEquals(HistoryView.Range.H1, HistoryView.Range.parse("1h").orElseThrow());
++        assertEquals(HistoryView.Range.H24, HistoryView.Range.parse("24h").orElseThrow());
++        assertEquals(HistoryView.Range.D7, HistoryView.Range.parse("7d").orElseThrow());
++        assertEquals(HistoryView.Range.D30, HistoryView.Range.parse("30D").orElseThrow());
++        assertTrue(HistoryView.Range.parse("2d").isEmpty());
++    }
++
++    @Test
++    void asciiRenderHasNoBlockCharacters() {
++        final long now = LocalDateTime.parse("2026-12-30T12:00:00").atZone(ZONE).toEpochSecond();
++        final List<String> lines = HistoryView.render(day(now), HistoryView.Range.H24, now, ZONE, 0, false);
++        assertTrue(lines.stream().noneMatch(l -> l.chars().anyMatch(c -> c >= 0x2581 && c <= 0x2588)), String.join("\n", lines));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/MinuteAccumulatorTest.java b/src/test/java/com/swag617/spaper/data/MinuteAccumulatorTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..10d86eb8332aac2a87b03166d6fac53568b1de8d
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/MinuteAccumulatorTest.java
+@@ -0,0 +1,52 @@
++package com.swag617.spaper.data;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class MinuteAccumulatorTest {
++    private static final long MS = 1_000_000L;
++
++    @Test
++    void drainReturnsTicksAndResets() {
++        final MinuteAccumulator acc = new MinuteAccumulator();
++        acc.onTick(10 * MS, true);
++        acc.onTick(20 * MS, true);
++        acc.onTick(70 * MS, true);
++        final MinuteAccumulator.RawMinute raw = acc.drain();
++        assertEquals(3, raw.count());
++        assertEquals(10 * MS, raw.tickNanos()[0]);
++        assertEquals(20 * MS, raw.tickNanos()[1]);
++        assertEquals(70 * MS, raw.tickNanos()[2]);
++        assertEquals(100 * MS, raw.sumNanos());
++        assertEquals(70 * MS, raw.worstNanos());
++        assertFalse(raw.paused());
++        assertEquals(0, acc.drain().count());
++    }
++
++    @Test
++    void abnormalTickMarksPaused() {
++        final MinuteAccumulator acc = new MinuteAccumulator();
++        acc.onTick(MS, true);
++        acc.onTick(MS, false);
++        assertTrue(acc.drain().paused());
++        acc.onTick(MS, true);
++        assertFalse(acc.drain().paused());
++    }
++
++    @Test
++    void overflowStillCounted() {
++        final MinuteAccumulator acc = new MinuteAccumulator();
++        for (int i = 0; i < 4999; i++) {
++            acc.onTick(MS, true);
++        }
++        acc.onTick(900 * MS, true);
++        final MinuteAccumulator.RawMinute raw = acc.drain();
++        assertEquals(5000, raw.count());
++        assertEquals(900 * MS, raw.worstNanos());
++        assertEquals(4999 * MS + 900 * MS, raw.sumNanos());
++        assertEquals(MinuteAccumulator.MAX_SAMPLES, raw.tickNanos().length);
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/SparklineTest.java b/src/test/java/com/swag617/spaper/data/SparklineTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..55864ed2be4c06329f8183a85d6633f40b4ffde8
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/SparklineTest.java
+@@ -0,0 +1,33 @@
++package com.swag617.spaper.data;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class SparklineTest {
++    @Test
++    void scalesMinToMax() {
++        assertEquals("▁▂▃▄▅▆▇█", Sparkline.render(new double[]{0, 1, 2, 3, 4, 5, 6, 7}));
++    }
++
++    @Test
++    void flatIsMiddle() {
++        assertEquals("▄▄", Sparkline.render(new double[]{5, 5}));
++    }
++
++    @Test
++    void nanIsGap() {
++        assertEquals("▁ █", Sparkline.render(new double[]{1, Double.NaN, 2}));
++    }
++
++    @Test
++    void allNanIsBlank() {
++        assertEquals("  ", Sparkline.render(new double[]{Double.NaN, Double.NaN}));
++    }
++
++    @Test
++    void asciiFallback() {
++        assertEquals("_.-:=+*#", Sparkline.renderAscii(new double[]{0, 1, 2, 3, 4, 5, 6, 7}));
++        assertEquals("_ #", Sparkline.renderAscii(new double[]{1, Double.NaN, 2}));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/TickStatsTest.java b/src/test/java/com/swag617/spaper/data/TickStatsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..10daaa03288967d593610fa2e2e40d067e4945b7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/TickStatsTest.java
+@@ -0,0 +1,31 @@
++package com.swag617.spaper.data;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class TickStatsTest {
++    private static final long MS = 1_000_000L;
++
++    @Test
++    void percentileAndWorst() {
++        final MinuteAccumulator acc = new MinuteAccumulator();
++        for (int i = 100; i >= 1; i--) {
++            acc.onTick(i * MS, true);
++        }
++        final TickStats stats = TickStats.of(acc.drain());
++        assertEquals(100, stats.ticks());
++        assertEquals(50.5, stats.avgMs(), 1e-9);
++        assertEquals(95.0, stats.p95Ms(), 1e-9);
++        assertEquals(100.0, stats.worstMs(), 1e-9);
++    }
++
++    @Test
++    void emptyMinuteIsZero() {
++        final TickStats stats = TickStats.of(new MinuteAccumulator().drain());
++        assertEquals(0, stats.ticks());
++        assertEquals(0.0, stats.avgMs());
++        assertEquals(0.0, stats.p95Ms());
++        assertEquals(0.0, stats.worstMs());
++    }
++}

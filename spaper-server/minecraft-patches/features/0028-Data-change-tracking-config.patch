@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:41:27 -0500
+Subject: [PATCH] Data: change tracking config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 67a33cd0100c97c4f72b459fb6b985828461bada..9052c3fec0c05ed1bd7cda92e26f3d72d8bf2178 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -206,6 +206,13 @@ public final class SPaperConfig {
+         dataMainThreadIoThresholdMs = Math.max(5, Math.min(1000, getInt("data.main-thread-io.threshold-ms", 20)));
+     }
+ 
++    // Data: fingerprint plugins and configs at each boot and compare MSPT before/after changes.
++    public static boolean dataChangeTrackingEnabled;
++
++    private static void dataChangeTracking() {
++        dataChangeTrackingEnabled = getBoolean("data.change-tracking.enabled", true);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);

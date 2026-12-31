@@ -1,0 +1,826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:38:14 -0500
+Subject: [PATCH] Data: main-thread I/O detector (/spaper io)
+
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index 58d6aeb073b68379888c211d08e92163acc66642..5c07352333d35e24426b068aead3bbbb184eac72 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -154,6 +154,16 @@ public final class SPaperData implements DataHost {
+         return SPaperConfig.dataFlightRecorderEnabled;
+     }
+ 
++    @Override
++    public boolean mainThreadIoEnabled() {
++        return SPaperConfig.dataMainThreadIoEnabled;
++    }
++
++    @Override
++    public int mainThreadIoThresholdMs() {
++        return SPaperConfig.dataMainThreadIoThresholdMs;
++    }
++
+     @Override
+     public int flightRecorderWindowMinutes() {
+         return SPaperConfig.dataFlightRecorderWindowMinutes;
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 6dbe416d0ceddac00acd0ed7ebf3d9b9d614454c..9fcc4ea15f5688479ac5b1bc21d3ef89c3ce52b0 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -55,8 +55,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -66,6 +66,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".history", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".plugins", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".incidents", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".io", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -107,6 +108,9 @@ public final class SPaperCommand extends Command {
+             if ("incidents".startsWith(partial)) {
+                 completions.add("incidents");
+             }
++            if ("io".startsWith(partial)) {
++                completions.add("io");
++            }
+             return completions;
+         }
+         if (args.length == 2 && args[0].equalsIgnoreCase("incidents")) {
+@@ -179,6 +183,20 @@ public final class SPaperCommand extends Command {
+             return this.executeHistory(sender, args.length > 1 ? args[1] : "24h");
+         }
+ 
++        if (args[0].equalsIgnoreCase("io")) {
++            if (!testPermission(sender, BASE_PERM + ".io")) {
++                return true;
++            }
++            final Data data = Data.current();
++            final com.swag617.spaper.data.IoGroups io = data == null ? null : data.io();
++            if (io == null) {
++                sender.sendMessage(text("Main-thread I/O detection is off (data.main-thread-io.enabled in spaper.yml) or the flight recorder is unavailable.", RED));
++                return true;
++            }
++            sendDataLines(sender, com.swag617.spaper.data.IoView.render(io.all()));
++            return true;
++        }
++
+         if (args[0].equalsIgnoreCase("incidents")) {
+             if (!testPermission(sender, BASE_PERM + ".incidents")) {
+                 return true;
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index 06d6de052ae7b6060f6c90fac5c024300f416032..f0f8afe8441749ef71868ad106a6cbb7327cffaa 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -53,6 +53,7 @@ public final class Data {
+     private final @Nullable FreezeWatchdog watchdog;
+     private final List<GarbageCollectorMXBean> pauseCollectors;
+     private final @Nullable JfrSession jfr;
++    private final @Nullable IoGroups io;
+ 
+     // main thread only
+     private volatile @Nullable Thread mainThread;
+@@ -121,9 +122,27 @@ public final class Data {
+             }
+         }
+         this.pauseCollectors = List.copyOf(collectors);
+-        this.jfr = host.flightRecorderEnabled()
+-            ? JfrSession.start(new JfrSession.Settings(true, Duration.ofMinutes(host.flightRecorderWindowMinutes()), 256L * MB), host::log).orElse(null)
++        this.mainThread = Thread.currentThread(); // install() runs on the server thread
++        final boolean profile = host.flightRecorderEnabled();
++        final boolean watchIo = host.mainThreadIoEnabled();
++        this.jfr = profile || watchIo
++            ? JfrSession.start(new JfrSession.Settings(profile,
++                Duration.ofMinutes(profile ? host.flightRecorderWindowMinutes() : 1), profile ? 256L * MB : 16L * MB), host::log).orElse(null)
+             : null;
++        if (watchIo && this.jfr != null) {
++            final IoGroups groups = new IoGroups();
++            IoEvent.watch(this.jfr, Duration.ofMillis(host.mainThreadIoThresholdMs()), () -> {
++                final Thread main = this.mainThread;
++                return main == null ? -1L : main.threadId();
++            }, loader -> PluginBlame.pluginForClassLoader(loader, host.plugins()), e -> {
++                if (groups.record(e).first()) {
++                    host.log(IoView.firstLine(e));
++                }
++            });
++            this.io = groups;
++        } else {
++            this.io = null;
++        }
+         if (host.incidentsEnabled()) {
+             final IncidentDetector.Settings settings = host.incidentSettings();
+             this.detector = new IncidentDetector(settings, this.zone);
+@@ -149,6 +168,11 @@ public final class Data {
+             data.history.maintain(LocalDate.now(data.zone), host.retentionDays());
+             data.incidents.maintain(LocalDate.now(data.zone), host.retentionDays());
+         }), 0L, 24L, TimeUnit.HOURS);
++        final IoGroups io = data.io;
++        if (io != null) {
++            data.executor.scheduleAtFixedRate(() -> data.safely("main-thread I/O summary",
++                () -> io.summaryLines().forEach(host::log)), 5L, 5L, TimeUnit.MINUTES);
++        }
+         current = data;
+         return data;
+     }
+@@ -177,6 +201,10 @@ public final class Data {
+         return this.jfr;
+     }
+ 
++    public @Nullable IoGroups io() {
++        return this.io;
++    }
++
+     /** Runs {@code job} on the data thread (for commands that read files). */
+     public void runAsync(final String what, final Runnable job) {
+         this.submit(what, job);
+@@ -500,8 +528,10 @@ public final class Data {
+             lines.add(new IncidentReport.PluginLine(plugin, ms, usual));
+             increases.put(plugin, ms - usual);
+         });
++        final Map<String, LikelyCause.IoBlock> ioBlocks = this.ioBlocks(closed.openedMillis(), closed.closedMillis(),
++            pluginTicks > 0L ? pluginTicks : Math.max(1L, wallMillis / 50L));
+         final LikelyCause.Decision decision = LikelyCause.decision(new LikelyCause.Inputs(
+-            closed.avgMspt(), normals.mspt(), wallMillis, gcMillis, increases, Map.of(), List.of()));
++            closed.avgMspt(), normals.mspt(), wallMillis, gcMillis, increases, ioBlocks, List.of()));
+         String cause = decision.sentence();
+         if (decision.plugin() != null) {
+             cause += String.format(Locale.ROOT, " (%.1f ms/tick, usually %.1f)",
+@@ -517,6 +547,7 @@ public final class Data {
+         report.health(this.minutesBetween(closed.openedMillis() - 15L * 60_000L, closed.closedMillis()));
+         report.errors(errors);
+         this.addProfile(report, closed.openedMillis(), closed.closedMillis());
++        this.addIoSection(report, closed.openedMillis(), closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+         this.pastIncidents.addLast(new long[] {closed.openedMillis(), closed.closedMillis()});
+@@ -580,6 +611,7 @@ public final class Data {
+         trace.add(" The full vanilla crash report is in the crash-reports folder.");
+         report.addSection("Crash", trace);
+         this.addProfile(report, closed.openedMillis() - 60_000L, closed.closedMillis());
++        this.addIoSection(report, closed.openedMillis() - 60_000L, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+         this.host.log("[SPaper] Crash incident written: spaper-data/incidents/" + id + "/report.txt");
+@@ -588,7 +620,7 @@ public final class Data {
+     /** Dumps the flight recorder into the incident folder and adds its Profile summary. */
+     private void addProfile(final IncidentReport report, final long fromMillis, final long toMillis) {
+         final JfrSession session = this.jfr;
+-        if (session == null) {
++        if (session == null || !this.host.flightRecorderEnabled()) {
+             return;
+         }
+         final Path recording = this.incidents.folder(report.id()).resolve("recording.jfr");
+@@ -613,8 +645,28 @@ public final class Data {
+         }
+     }
+ 
++    /** Each plugin's main-thread I/O in the window as ms per tick, for the first likely-cause rule. */
++    private Map<String, LikelyCause.IoBlock> ioBlocks(final long fromMillis, final long toMillis, final long ticks) {
++        final IoGroups groups = this.io;
++        if (groups == null) {
++            return Map.of();
++        }
++        final Map<String, IoEvent.Kind> kinds = groups.dominantKindByPlugin(fromMillis, toMillis);
++        final Map<String, LikelyCause.IoBlock> out = new HashMap<>();
++        groups.blockedMillisByPlugin(fromMillis, toMillis).forEach((plugin, ms) -> out.put("server".equals(plugin) ? "Server code" : plugin,
++            new LikelyCause.IoBlock(ms / ticks, kinds.getOrDefault(plugin, IoEvent.Kind.NETWORK).what())));
++        return out;
++    }
++
++    private void addIoSection(final IncidentReport report, final long fromMillis, final long toMillis) {
++        final IoGroups groups = this.io;
++        if (groups != null) {
++            report.addSection("Main-thread I/O", IoView.rows(groups.activeIn(fromMillis, toMillis)));
++        }
++    }
++
+     private void capRecordings() {
+-        if (this.jfr != null) {
++        if (this.jfr != null && this.host.flightRecorderEnabled()) {
+             this.incidents.capRecordings(this.host.flightRecorderMaxDiskMb() * MB);
+         }
+     }
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index 348702a762d04083e3b4eecc6c9bd7b0e8e30410..30ae12b30ad185c7bee396491bb64d8180d8e96d 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -37,6 +37,10 @@ public interface DataHost {
+ 
+     boolean flightRecorderEnabled();
+ 
++    boolean mainThreadIoEnabled();
++
++    int mainThreadIoThresholdMs();
++
+     int flightRecorderWindowMinutes();
+ 
+     long flightRecorderMaxDiskMb();
+diff --git a/src/main/java/com/swag617/spaper/data/IoEvent.java b/src/main/java/com/swag617/spaper/data/IoEvent.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3217b4bd0ac0838e62dd458de09e5516b00b3651
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IoEvent.java
+@@ -0,0 +1,141 @@
++package com.swag617.spaper.data;
++
++import java.nio.file.InvalidPathException;
++import java.nio.file.Path;
++import java.time.Duration;
++import java.util.List;
++import java.util.Optional;
++import java.util.function.Consumer;
++import java.util.function.Function;
++import java.util.function.LongSupplier;
++import jdk.jfr.consumer.RecordedClass;
++import jdk.jfr.consumer.RecordedClassLoader;
++import jdk.jfr.consumer.RecordedEvent;
++import jdk.jfr.consumer.RecordedFrame;
++import jdk.jfr.consumer.RecordedMethod;
++import jdk.jfr.consumer.RecordedStackTrace;
++import jdk.jfr.consumer.RecordedThread;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** One slow socket or file read/write on the main thread, from JFR. */
++@DefaultQualifier(NonNull.class)
++public record IoEvent(Kind kind, String target, long durationNanos, String plugin, String where, long atMillis) {
++    public enum Kind {
++        NETWORK("a network call", "network"),
++        FILE("a file", "file");
++
++        private final String what;
++        private final String label;
++
++        Kind(final String what, final String label) {
++            this.what = what;
++            this.label = label;
++        }
++
++        /** "a network call" / "a file", as in the likely-cause sentence. */
++        public String what() {
++            return this.what;
++        }
++
++        public String label() {
++            return this.label;
++        }
++    }
++
++    static final List<String> EVENTS = List.of("jdk.SocketRead", "jdk.SocketWrite", "jdk.FileRead", "jdk.FileWrite");
++
++    /** Subscribes to the four I/O events at {@code threshold}; {@code sink} runs on the JFR stream thread. */
++    public static void watch(final JfrSession session, final Duration threshold, final LongSupplier mainThreadId,
++                             final Function<@Nullable String, Optional<String>> pluginForLoader, final Consumer<IoEvent> sink) {
++        for (final String name : EVENTS) {
++            session.onEvent(name, threshold, e -> from(e, mainThreadId.getAsLong(), pluginForLoader).ifPresent(sink));
++        }
++    }
++
++    public static Optional<IoEvent> from(final RecordedEvent e, final long mainThreadId, final Function<@Nullable String, Optional<String>> pluginForLoader) {
++        final @Nullable RecordedThread thread = e.getThread();
++        if (thread == null || thread.getJavaThreadId() != mainThreadId) {
++            return Optional.empty();
++        }
++        final String name = e.getEventType().getName();
++        final Kind kind;
++        final String target;
++        if (name.startsWith("jdk.Socket")) {
++            kind = Kind.NETWORK;
++            final String host = e.hasField("host") ? e.getString("host") : null;
++            final String address = e.hasField("address") ? e.getString("address") : null;
++            final String who = host != null && !host.isEmpty() ? host : address == null ? "?" : address;
++            target = who + ":" + (e.hasField("port") ? e.getInt("port") : 0);
++        } else if (name.startsWith("jdk.File")) {
++            kind = Kind.FILE;
++            target = fileName(e.hasField("path") ? e.getString("path") : null);
++        } else {
++            return Optional.empty();
++        }
++        String plugin = "server";
++        String where = "?";
++        final @Nullable RecordedStackTrace stack = e.getStackTrace();
++        if (stack != null && !stack.getFrames().isEmpty()) {
++            final List<RecordedFrame> frames = stack.getFrames();
++            @Nullable RecordedFrame firstOwn = null;
++            for (final RecordedFrame frame : frames) {
++                final Optional<String> owner = pluginForLoader.apply(loaderName(frame.getMethod()));
++                if (owner.isPresent()) {
++                    plugin = owner.get();
++                    firstOwn = frame;
++                    break;
++                }
++            }
++            if (firstOwn == null) {
++                for (final RecordedFrame frame : frames) {
++                    if (!isJdk(className(frame.getMethod()))) {
++                        firstOwn = frame;
++                        break;
++                    }
++                }
++            }
++            where = simpleName(firstOwn == null ? frames.get(0).getMethod() : firstOwn.getMethod());
++        }
++        return Optional.of(new IoEvent(kind, target, e.getDuration().toNanos(), plugin, where, e.getStartTime().toEpochMilli()));
++    }
++
++    private static String fileName(final @Nullable String path) {
++        if (path == null || path.isEmpty()) {
++            return "?";
++        }
++        try {
++            final @Nullable Path file = Path.of(path).getFileName();
++            return file == null ? path : file.toString();
++        } catch (final InvalidPathException ex) {
++            return path;
++        }
++    }
++
++    private static boolean isJdk(final String className) {
++        return className.startsWith("java.") || className.startsWith("javax.") || className.startsWith("jdk.")
++            || className.startsWith("sun.") || className.startsWith("com.sun.");
++    }
++
++    private static String className(final @Nullable RecordedMethod method) {
++        final @Nullable RecordedClass type = method == null ? null : method.getType();
++        return type == null ? "?" : type.getName();
++    }
++
++    private static @Nullable String loaderName(final @Nullable RecordedMethod method) {
++        final @Nullable RecordedClass type = method == null ? null : method.getType();
++        final @Nullable RecordedClassLoader loader = type == null ? null : type.getClassLoader();
++        return loader == null ? null : loader.getName();
++    }
++
++    /** {@code SimpleClass.method}; nested classes keep their outer name. */
++    private static String simpleName(final @Nullable RecordedMethod method) {
++        if (method == null) {
++            return "?";
++        }
++        final String cls = className(method);
++        final int dot = cls.lastIndexOf('.');
++        return (dot < 0 ? cls : cls.substring(dot + 1)) + "." + method.getName();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/IoGroups.java b/src/main/java/com/swag617/spaper/data/IoGroups.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cc5f6913f3c9d7ef7599b9e6871349ffe181b13
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IoGroups.java
+@@ -0,0 +1,161 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.Deque;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Main-thread I/O grouped like Stage 1 errors: key = plugin + kind + where. Thread-safe (the
++ * JFR stream thread records, the data thread and commands read). Group totals last since
++ * startup; the last 10 minutes of events are kept for incident windows.
++ */
++@DefaultQualifier(NonNull.class)
++public final class IoGroups {
++    static final long KEEP_MILLIS = 10L * 60_000L;
++    static final int MAX_GROUPS = 500;
++    static final int MAX_RECENT = 10_000;
++
++    public static final class Group {
++        private final String plugin;
++        private final IoEvent.Kind kind;
++        private final String where;
++        private String target;
++        private int count;
++        private long totalNanos;
++        private long worstNanos;
++        private int pendingCount;
++        private long pendingNanos;
++        private long pendingWorst;
++
++        Group(final IoEvent e) {
++            this.plugin = e.plugin();
++            this.kind = e.kind();
++            this.where = e.where();
++            this.target = e.target();
++        }
++
++        public String plugin() { return this.plugin; }
++        public IoEvent.Kind kind() { return this.kind; }
++        public String where() { return this.where; }
++        public String target() { return this.target; }
++        public int count() { return this.count; }
++        public long totalMillis() { return this.totalNanos / 1_000_000L; }
++        public long worstMillis() { return this.worstNanos / 1_000_000L; }
++
++        void add(final IoEvent e) {
++            this.target = e.target();
++            this.count++;
++            this.totalNanos += e.durationNanos();
++            this.worstNanos = Math.max(this.worstNanos, e.durationNanos());
++        }
++
++        Group copy() {
++            final Group g = new Group(new IoEvent(this.kind, this.target, 0L, this.plugin, this.where, 0L));
++            g.count = this.count;
++            g.totalNanos = this.totalNanos;
++            g.worstNanos = this.worstNanos;
++            return g;
++        }
++    }
++
++    public record Occurrence(Group group, boolean first) {
++    }
++
++    private final Map<String, Group> groups = new LinkedHashMap<>();
++    private final Deque<IoEvent> recent = new ArrayDeque<>();
++
++    public synchronized Occurrence record(final IoEvent e) {
++        this.recent.addLast(e);
++        while (this.recent.size() > MAX_RECENT || (!this.recent.isEmpty() && this.recent.peekFirst().atMillis() < e.atMillis() - KEEP_MILLIS)) {
++            this.recent.removeFirst();
++        }
++        final String key = e.plugin() + '\u0000' + e.kind() + '\u0000' + e.where();
++        Group group = this.groups.get(key);
++        // Only a stored group may print its own first line; past the cap nothing would ever summarize it.
++        boolean first = false;
++        if (group == null) {
++            group = new Group(e);
++            if (this.groups.size() < MAX_GROUPS) {
++                this.groups.put(key, group);
++                first = true;
++            }
++        } else {
++            group.pendingCount++;
++            group.pendingNanos += e.durationNanos();
++            group.pendingWorst = Math.max(group.pendingWorst, e.durationNanos());
++        }
++        group.add(e);
++        return new Occurrence(group, first);
++    }
++
++    /** One line per group that repeated since the last call (the first occurrence printed its own line). */
++    public synchronized List<String> summaryLines() {
++        final List<String> out = new ArrayList<>();
++        for (final Group g : this.groups.values()) {
++            if (g.pendingCount == 0) {
++                continue;
++            }
++            out.add(String.format(Locale.ROOT, "[SPaper] %s main-thread %s I/O (%s) in %s repeated %d times in the last 5 minutes, %,d ms total, worst %,d ms. /spaper io",
++                g.plugin, g.kind.label(), g.target, g.where, g.pendingCount, g.pendingNanos / 1_000_000L, g.pendingWorst / 1_000_000L));
++            g.pendingCount = 0;
++            g.pendingNanos = 0L;
++            g.pendingWorst = 0L;
++        }
++        return out;
++    }
++
++    /** Snapshot of every group since startup, largest total first. */
++    public synchronized List<Group> all() {
++        final List<Group> out = new ArrayList<>();
++        for (final Group g : this.groups.values()) {
++            out.add(g.copy());
++        }
++        out.sort(Comparator.comparingLong(Group::totalMillis).reversed());
++        return out;
++    }
++
++    /** Groups built from only the events that started in [fromMillis, toMillis], largest total first. */
++    public synchronized List<Group> activeIn(final long fromMillis, final long toMillis) {
++        final Map<String, Group> window = new LinkedHashMap<>();
++        for (final IoEvent e : this.recent) {
++            if (e.atMillis() >= fromMillis && e.atMillis() <= toMillis) {
++                window.computeIfAbsent(e.plugin() + '\u0000' + e.kind() + '\u0000' + e.where(), k -> new Group(e)).add(e);
++            }
++        }
++        final List<Group> out = new ArrayList<>(window.values());
++        out.sort(Comparator.comparingLong(Group::totalMillis).reversed());
++        return out;
++    }
++
++    public synchronized Map<String, Double> blockedMillisByPlugin(final long fromMillis, final long toMillis) {
++        final Map<String, Double> out = new HashMap<>();
++        for (final IoEvent e : this.recent) {
++            if (e.atMillis() >= fromMillis && e.atMillis() <= toMillis) {
++                out.merge(e.plugin(), e.durationNanos() / 1_000_000.0, Double::sum);
++            }
++        }
++        return out;
++    }
++
++    /** The kind each plugin spent the most blocked time on in the window. */
++    public synchronized Map<String, IoEvent.Kind> dominantKindByPlugin(final long fromMillis, final long toMillis) {
++        final Map<String, long[]> nanos = new HashMap<>();
++        for (final IoEvent e : this.recent) {
++            if (e.atMillis() >= fromMillis && e.atMillis() <= toMillis) {
++                nanos.computeIfAbsent(e.plugin(), k -> new long[IoEvent.Kind.values().length])[e.kind().ordinal()] += e.durationNanos();
++            }
++        }
++        final Map<String, IoEvent.Kind> out = new HashMap<>();
++        nanos.forEach((plugin, byKind) -> out.put(plugin, byKind[IoEvent.Kind.FILE.ordinal()] > byKind[IoEvent.Kind.NETWORK.ordinal()]
++            ? IoEvent.Kind.FILE : IoEvent.Kind.NETWORK));
++        return out;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/IoView.java b/src/main/java/com/swag617/spaper/data/IoView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ace1c6e9a2e4f4d37d411f739f2ca8cdef7121b
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IoView.java
+@@ -0,0 +1,43 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Console line for a first occurrence, and {@code /spaper io}. */
++@DefaultQualifier(NonNull.class)
++public final class IoView {
++    public static final String FOOTER = "Databases used through native code (for example SQLite) are not detected.";
++
++    private IoView() {
++    }
++
++    public static String firstLine(final IoEvent e) {
++        final String who = "server".equals(e.plugin()) ? "Server code" : e.plugin();
++        return String.format(Locale.ROOT, "[SPaper] %s waited %d ms on %s (%s) on the main thread, in %s. The server freezes while it waits. Repeats will be summarized.",
++            who, e.durationNanos() / 1_000_000L, e.kind().what(), e.target(), e.where());
++    }
++
++    public static List<String> render(final List<IoGroups.Group> groups) {
++        final List<String> out = new ArrayList<>();
++        out.add("Main-thread I/O since startup (plugin, kind, target, count, total, worst, where)");
++        out.addAll(rows(groups));
++        return out;
++    }
++
++    /** Group rows and the footer, without a header (the incident report's section). */
++    public static List<String> rows(final List<IoGroups.Group> groups) {
++        final List<String> out = new ArrayList<>();
++        if (groups.isEmpty()) {
++            out.add(" No slow main-thread I/O seen.");
++        }
++        for (final IoGroups.Group g : groups.subList(0, Math.min(15, groups.size()))) {
++            out.add(String.format(Locale.ROOT, " %-18s %-7s %-24s x%-5d %,7d ms total  worst %,6d ms  in %s",
++                g.plugin(), g.kind().label(), g.target(), g.count(), g.totalMillis(), g.worstMillis(), g.where()));
++        }
++        out.add(FOOTER);
++        return out;
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+index 67e984b41ea170cf93a0fef153bff477eb1a60e5..07f82576b4efc5b582464ebd0d4b3ecefba631e1 100644
+--- a/src/test/java/com/swag617/spaper/data/FakeDataHost.java
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -32,6 +32,8 @@ final class FakeDataHost implements DataHost {
+     @Override public IncidentDetector.Settings incidentSettings() { return this.incidentSettings; }
+     @Override public List<com.swag617.spaper.diagnostics.PluginRef> plugins() { return List.of(); }
+     @Override public boolean flightRecorderEnabled() { return this.flightRecorder; }
++    @Override public boolean mainThreadIoEnabled() { return false; }
++    @Override public int mainThreadIoThresholdMs() { return 20; }
+     @Override public int flightRecorderWindowMinutes() { return 5; }
+     @Override public long flightRecorderMaxDiskMb() { return 500L; }
+ }
+diff --git a/src/test/java/com/swag617/spaper/data/IoDetectionTest.java b/src/test/java/com/swag617/spaper/data/IoDetectionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..53590d4195c1256cc14d22407f24fc1fd6fb67bf
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/IoDetectionTest.java
+@@ -0,0 +1,88 @@
++package com.swag617.spaper.data;
++
++import java.io.InputStream;
++import java.net.InetAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.time.Duration;
++import java.util.Optional;
++import java.util.concurrent.BlockingQueue;
++import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.TimeUnit;
++import jdk.jfr.FlightRecorder;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++class IoDetectionTest {
++    /** A listener that answers one byte 100 ms after accepting. */
++    private static ServerSocket slowListener() throws Exception {
++        final ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
++        final Thread responder = new Thread(() -> {
++            try (Socket s = server.accept()) {
++                Thread.sleep(100L);
++                s.getOutputStream().write(1);
++                s.getOutputStream().flush();
++                Thread.sleep(200L);
++            } catch (final Exception ignored) {
++                // test listener
++            }
++        }, "slow listener");
++        responder.setDaemon(true);
++        responder.start();
++        return server;
++    }
++
++    private static void readOnce(final int port) throws Exception {
++        try (Socket client = new Socket(InetAddress.getLoopbackAddress(), port); InputStream in = client.getInputStream()) {
++            in.read();
++        }
++    }
++
++    @Test
++    void detectsSlowSocketReadOnWatchedThread() throws Exception {
++        assumeTrue(FlightRecorder.isAvailable());
++        final BlockingQueue<IoEvent> got = new LinkedBlockingQueue<>();
++        final long me = Thread.currentThread().threadId();
++        try (ServerSocket server = slowListener();
++             JfrSession session = JfrSession.start(new JfrSession.Settings(false, Duration.ofMinutes(1), 16L << 20), msg -> { }).orElseThrow()) {
++            IoEvent.watch(session, Duration.ofMillis(20), () -> me, loader -> Optional.empty(), got::add);
++            Thread.sleep(500L);
++            readOnce(server.getLocalPort());
++            final IoEvent e = got.poll(5, TimeUnit.SECONDS);
++            assertNotNull(e, "no I/O event within 5 s");
++            assertEquals(IoEvent.Kind.NETWORK, e.kind());
++            assertTrue(e.durationNanos() >= 90_000_000L, "duration " + e.durationNanos());
++            final String port = ":" + server.getLocalPort();
++            assertTrue(e.target().equals("127.0.0.1" + port) || e.target().equals("localhost" + port), e.target());
++            assertEquals("server", e.plugin());
++            assertTrue(e.where().startsWith("IoDetectionTest."), e.where());
++        }
++    }
++
++    @Test
++    void ignoresOtherThreads() throws Exception {
++        assumeTrue(FlightRecorder.isAvailable());
++        final BlockingQueue<IoEvent> got = new LinkedBlockingQueue<>();
++        final long me = Thread.currentThread().threadId();
++        try (ServerSocket server = slowListener();
++             JfrSession session = JfrSession.start(new JfrSession.Settings(false, Duration.ofMinutes(1), 16L << 20), msg -> { }).orElseThrow()) {
++            IoEvent.watch(session, Duration.ofMillis(20), () -> me, loader -> Optional.empty(), got::add);
++            Thread.sleep(500L);
++            final Thread other = new Thread(() -> {
++                try {
++                    readOnce(server.getLocalPort());
++                } catch (final Exception ignored) {
++                    // asserted through the queue
++                }
++            });
++            other.start();
++            other.join();
++            assertNull(got.poll(3, TimeUnit.SECONDS));
++        }
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/IoGroupsTest.java b/src/test/java/com/swag617/spaper/data/IoGroupsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d5530d8a77c80d96a065685bbd76e614ab8fffa
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/IoGroupsTest.java
+@@ -0,0 +1,84 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class IoGroupsTest {
++    private static IoEvent event(final long ms, final long at) {
++        return new IoEvent(IoEvent.Kind.NETWORK, "db.local:3306", ms * 1_000_000L, "EconomyPlus", "Economy.getBalance", at);
++    }
++
++    @Test
++    void firstThenRepeat() {
++        final IoGroups groups = new IoGroups();
++        final IoGroups.Occurrence first = groups.record(event(180, 1000));
++        final IoGroups.Occurrence second = groups.record(event(30, 2000));
++        assertTrue(first.first());
++        assertFalse(second.first());
++        assertSame(first.group(), second.group());
++        assertEquals(2, groups.all().get(0).count());
++        assertEquals(1, groups.all().size());
++    }
++
++    @Test
++    void otherWhereIsOtherGroup() {
++        final IoGroups groups = new IoGroups();
++        groups.record(event(180, 1000));
++        assertTrue(groups.record(new IoEvent(IoEvent.Kind.NETWORK, "db.local:3306", 50_000_000L, "EconomyPlus", "Economy.save", 2000)).first());
++        assertTrue(groups.record(new IoEvent(IoEvent.Kind.FILE, "data.yml", 50_000_000L, "EconomyPlus", "Economy.getBalance", 2000)).first());
++        assertEquals(3, groups.all().size());
++    }
++
++    @Test
++    void summaryLine() {
++        final IoGroups groups = new IoGroups();
++        groups.record(event(180, 1000));
++        assertTrue(groups.summaryLines().isEmpty(), "the first occurrence already printed its own line");
++        groups.record(event(200, 2000));
++        groups.record(event(150, 3000));
++        groups.record(event(100, 4000));
++        final List<String> lines = groups.summaryLines();
++        assertEquals(1, lines.size());
++        assertTrue(lines.get(0).contains("repeated 3 times") && lines.get(0).contains("450 ms total") && lines.get(0).contains("worst 200 ms"), lines.get(0));
++        assertTrue(groups.summaryLines().isEmpty());
++    }
++
++    @Test
++    void windowSum() {
++        final IoGroups groups = new IoGroups();
++        groups.record(event(100, 1000));
++        groups.record(event(100, 5000));
++        assertEquals(Map.of("EconomyPlus", 100.0), groups.blockedMillisByPlugin(0, 2000));
++        assertEquals(IoEvent.Kind.NETWORK, groups.dominantKindByPlugin(0, 6000).get("EconomyPlus"));
++        assertEquals(1, groups.activeIn(0, 2000).size());
++        assertEquals(1, groups.activeIn(0, 2000).get(0).count());
++        assertTrue(groups.activeIn(6000, 7000).isEmpty());
++    }
++
++    @Test
++    void oldEventsLeaveTheWindowStore() {
++        final IoGroups groups = new IoGroups();
++        groups.record(event(100, 1000));
++        groups.record(event(100, 1000 + 11 * 60_000L));
++        assertTrue(groups.blockedMillisByPlugin(0, 2000).isEmpty());
++        assertEquals(2, groups.all().get(0).count(), "group totals are kept since startup");
++    }
++
++    @Test
++    void capStopsNewFirstLines() {
++        final IoGroups groups = new IoGroups();
++        for (int i = 0; i < IoGroups.MAX_GROUPS; i++) {
++            groups.record(new IoEvent(IoEvent.Kind.FILE, "f" + i, 30_000_000L, "Spammy", "Spammy.m" + i, 1000));
++        }
++        final IoEvent overCap = new IoEvent(IoEvent.Kind.FILE, "over", 30_000_000L, "Spammy", "Spammy.over", 2000);
++        assertFalse(groups.record(overCap).first(), "a group past the cap is not stored, so it must not print a first line");
++        assertFalse(groups.record(overCap).first(), "and not on every later event either");
++        assertEquals(IoGroups.MAX_GROUPS, groups.all().size());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/IoViewTest.java b/src/test/java/com/swag617/spaper/data/IoViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb37a5ff67dcfe084b917ad27d928cccb9f54ae6
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/IoViewTest.java
+@@ -0,0 +1,32 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class IoViewTest {
++    @Test
++    void firstLineFormat() {
++        final IoEvent e = new IoEvent(IoEvent.Kind.NETWORK, "db.local:3306", 180_000_000L, "EconomyPlus", "Economy.getBalance", 0L);
++        assertEquals("[SPaper] EconomyPlus waited 180 ms on a network call (db.local:3306) on the main thread, in Economy.getBalance. "
++            + "The server freezes while it waits. Repeats will be summarized.", IoView.firstLine(e));
++    }
++
++    @Test
++    void renderListsGroupsAndFooter() {
++        final IoGroups groups = new IoGroups();
++        groups.record(new IoEvent(IoEvent.Kind.FILE, "data.yml", 40_000_000L, "Shop", "Shop.save", 0L));
++        final List<String> lines = IoView.render(groups.all());
++        assertTrue(lines.stream().anyMatch(l -> l.contains("Shop") && l.contains("file") && l.contains("data.yml") && l.contains("Shop.save")), lines.toString());
++        assertEquals(IoView.FOOTER, lines.get(lines.size() - 1));
++        assertEquals("Databases used through native code (for example SQLite) are not detected.", IoView.FOOTER);
++    }
++
++    @Test
++    void renderEmpty() {
++        final List<String> lines = IoView.render(List.of());
++        assertTrue(lines.stream().anyMatch(l -> l.contains("No slow main-thread I/O")), lines.toString());
++    }
++}

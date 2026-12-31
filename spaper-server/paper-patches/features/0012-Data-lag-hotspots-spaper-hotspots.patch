@@ -1,0 +1,696 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:37:19 -0500
+Subject: [PATCH] Data: lag hotspots (/spaper hotspots)
+
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index 0da8611484e4568fef44b49566906503b5c9ee63..c7cf3269329c8ebcfc108fe057370aca0a356eb0 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -154,6 +154,74 @@ public final class SPaperData implements DataHost {
+         return SPaperConfig.dataFlightRecorderEnabled;
+     }
+ 
++    @Override
++    public boolean hotspotsEnabled() {
++        return SPaperConfig.dataHotspotsEnabled;
++    }
++
++    @Override
++    public int hotspotSampleEveryTicks() {
++        return SPaperConfig.dataHotspotsSampleEveryTicks;
++    }
++
++    @Override
++    public java.util.Optional<String> nearestPlayer(final String world, final int blockX, final int blockZ, final int maxDistance) {
++        final org.bukkit.World w = Bukkit.getWorld(world);
++        if (w == null) {
++            return java.util.Optional.empty();
++        }
++        @Nullable String best = null;
++        double bestSq = (double) maxDistance * maxDistance;
++        for (final org.bukkit.entity.Player player : w.getPlayers()) {
++            final org.bukkit.Location at = player.getLocation();
++            final double dx = at.getX() - blockX;
++            final double dz = at.getZ() - blockZ;
++            if (dx * dx + dz * dz <= bestSq) {
++                bestSq = dx * dx + dz * dz;
++                best = player.getName();
++            }
++        }
++        return java.util.Optional.ofNullable(best);
++    }
++
++    /** Before an entity or block entity tick: {@code System.nanoTime()} on a sampled tick, else 0. */
++    public static long hotspotStart() {
++        final Data d = data;
++        return d == null ? 0L : d.hotspotStart();
++    }
++
++    public static void hotspotEntity(final net.minecraft.world.entity.Entity entity, final long start) {
++        final long nanos = System.nanoTime() - start;
++        final Data d = data;
++        if (d == null) {
++            return;
++        }
++        try {
++            final net.minecraft.world.level.ChunkPos pos = entity.chunkPosition();
++            d.hotspotRecord(entity.level().getWorld().getName(), pos.x(), pos.z(), com.swag617.spaper.data.HotspotSampler.Kind.ENTITY,
++                net.minecraft.world.entity.EntityType.getKey(entity.getType()).getPath(), nanos);
++        } catch (final RuntimeException e) {
++            // never break the entity tick loop
++        }
++    }
++
++    public static void hotspotBlockEntity(final net.minecraft.world.level.Level level, final net.minecraft.world.level.block.entity.TickingBlockEntity ticker, final long start) {
++        final long nanos = System.nanoTime() - start;
++        final Data d = data;
++        if (d == null) {
++            return;
++        }
++        try {
++            final net.minecraft.core.BlockPos pos = ticker.getPos();
++            final String type = ticker.getType();
++            final int colon = type.indexOf(':');
++            d.hotspotRecord(level.getWorld().getName(), pos.getX() >> 4, pos.getZ() >> 4, com.swag617.spaper.data.HotspotSampler.Kind.BLOCK_ENTITY,
++                colon >= 0 ? type.substring(colon + 1) : type, nanos);
++        } catch (final RuntimeException e) {
++            // never break the block entity tick loop
++        }
++    }
++
+     @Override
+     public boolean changeTrackingEnabled() {
+         return SPaperConfig.dataChangeTrackingEnabled;
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 7e98040d4c51d04108167e08bfbd45f845d72cd8..9346250af5e13f6a20171312b6a35fa96b240f6c 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -55,8 +55,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes|hotspots";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes" + ";" + BASE_PERM + ".hotspots");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -68,6 +68,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".incidents", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".io", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".changes", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".hotspots", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -115,6 +116,9 @@ public final class SPaperCommand extends Command {
+             if ("changes".startsWith(partial)) {
+                 completions.add("changes");
+             }
++            if ("hotspots".startsWith(partial)) {
++                completions.add("hotspots");
++            }
+             return completions;
+         }
+         if (args.length == 2 && args[0].equalsIgnoreCase("incidents")) {
+@@ -187,6 +191,20 @@ public final class SPaperCommand extends Command {
+             return this.executeHistory(sender, args.length > 1 ? args[1] : "24h");
+         }
+ 
++        if (args[0].equalsIgnoreCase("hotspots")) {
++            if (!testPermission(sender, BASE_PERM + ".hotspots")) {
++                return true;
++            }
++            final Data data = Data.current();
++            final com.swag617.spaper.data.HotspotSampler spots = data == null ? null : data.hotspots();
++            if (spots == null) {
++                sender.sendMessage(text("Lag hotspots are off (data.hotspots.enabled in spaper.yml).", RED));
++                return true;
++            }
++            sendDataLines(sender, com.swag617.spaper.data.HotspotView.render(spots.top(10, 5), data::nearestPlayer, spots.anyMinuteRolled()));
++            return true;
++        }
++
+         if (args[0].equalsIgnoreCase("changes")) {
+             if (!testPermission(sender, BASE_PERM + ".changes")) {
+                 return true;
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index 27b4a63c3b96c0b367f878357436c2ccb97b3b78..819d0db43af5484d64d3871d37f84bd6e9755af1 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -55,6 +55,7 @@ public final class Data {
+     private final List<GarbageCollectorMXBean> pauseCollectors;
+     private final @Nullable JfrSession jfr;
+     private final @Nullable IoGroups io;
++    private final @Nullable HotspotSampler hotspots;
+ 
+     // main thread only
+     private volatile @Nullable Thread mainThread;
+@@ -117,6 +118,7 @@ public final class Data {
+         this.history = new HistoryStore(host.dataFolder().resolve("history"), this.zone);
+         this.incidents = new IncidentStore(host.dataFolder().resolve("incidents"), this.zone);
+         this.boots = new BootStore(host.dataFolder().resolve("boots.jsonl"));
++        this.hotspots = host.hotspotsEnabled() ? new HotspotSampler(host.hotspotSampleEveryTicks()) : null;
+         final List<GarbageCollectorMXBean> collectors = new ArrayList<>();
+         for (final GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+             if (!gc.getName().contains("Concurrent") && !gc.getName().contains("Cycles")) {
+@@ -207,6 +209,29 @@ public final class Data {
+         return this.io;
+     }
+ 
++    public @Nullable HotspotSampler hotspots() {
++        return this.hotspots;
++    }
++
++    /** Main thread: the nearest online player within 128 blocks of a hotspot. */
++    public java.util.Optional<String> nearestPlayer(final HotspotSampler.Line line) {
++        return this.host.nearestPlayer(line.world(), line.blockX(), line.blockZ(), 128);
++    }
++
++    /** Main thread, before each entity or block entity tick: {@code System.nanoTime()} on a sampled tick, else 0. */
++    public long hotspotStart() {
++        final HotspotSampler h = this.hotspots;
++        return h != null && h.sampling() ? System.nanoTime() : 0L;
++    }
++
++    /** Main thread, after a timed entity or block entity tick. */
++    public void hotspotRecord(final String world, final int chunkX, final int chunkZ, final HotspotSampler.Kind kind, final String type, final long nanos) {
++        final HotspotSampler h = this.hotspots;
++        if (h != null) {
++            h.record(world, chunkX, chunkZ, kind, type, nanos);
++        }
++    }
++
+     /** Runs {@code job} on the data thread (for commands that read files). */
+     public void runAsync(final String what, final Runnable job) {
+         this.submit(what, job);
+@@ -263,6 +288,10 @@ public final class Data {
+         if (this.mainThread == null) {
+             this.mainThread = Thread.currentThread();
+         }
++        final HotspotSampler spots = this.hotspots;
++        if (spots != null) {
++            spots.onTickEnd();
++        }
+         final long now = System.currentTimeMillis();
+         final boolean normal = this.host.tickingNormal();
+         if (this.detector != null) {
+@@ -274,13 +303,16 @@ public final class Data {
+         final boolean history = this.host.historyEnabled();
+         if (history) {
+             this.accumulator.onTick(tickNanos, normal);
+-        } else if (this.costs == null) {
++        } else if (this.costs == null && spots == null) {
+             return;
+         }
+         final long minute = now / 60_000L;
+         if (this.currentMinute == 0L) {
+             this.currentMinute = minute;
+         } else if (minute != this.currentMinute) {
++            if (spots != null) {
++                spots.rollMinute();
++            }
+             this.handOffMinute(this.currentMinute * 60L);
+             this.currentMinute = minute;
+         }
+@@ -548,8 +580,13 @@ public final class Data {
+         });
+         final Map<String, LikelyCause.IoBlock> ioBlocks = this.ioBlocks(closed.openedMillis(), closed.closedMillis(),
+             pluginTicks > 0L ? pluginTicks : Math.max(1L, wallMillis / 50L));
++        final List<HotspotSampler.Line> spots = this.hotspotsSince(closed.openedMillis());
++        final List<LikelyCause.Place> places = new ArrayList<>();
++        for (final HotspotSampler.Line line : spots) {
++            places.add(new LikelyCause.Place(placeLabel(line), line.msPerTick()));
++        }
+         final LikelyCause.Decision decision = LikelyCause.decision(new LikelyCause.Inputs(
+-            closed.avgMspt(), normals.mspt(), wallMillis, gcMillis, increases, ioBlocks, List.of()));
++            closed.avgMspt(), normals.mspt(), wallMillis, gcMillis, increases, ioBlocks, places));
+         String cause = decision.sentence();
+         if (decision.plugin() != null) {
+             cause += String.format(Locale.ROOT, " (%.1f ms/tick, usually %.1f)",
+@@ -566,6 +603,7 @@ public final class Data {
+         report.errors(errors);
+         this.addProfile(report, closed.openedMillis(), closed.closedMillis());
+         this.addIoSection(report, closed.openedMillis(), closed.closedMillis());
++        this.addHotspots(report, spots);
+         this.addRecentChanges(report, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+@@ -631,6 +669,7 @@ public final class Data {
+         report.addSection("Crash", trace);
+         this.addProfile(report, closed.openedMillis() - 60_000L, closed.closedMillis());
+         this.addIoSection(report, closed.openedMillis() - 60_000L, closed.closedMillis());
++        this.addHotspots(report, this.hotspotsSince(closed.openedMillis() - 60_000L));
+         this.addRecentChanges(report, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+@@ -665,6 +704,27 @@ public final class Data {
+         }
+     }
+ 
++    /** Top 5 hotspot chunks over the rolled minutes since {@code fromMillis} (at least 1, at most 5). */
++    private List<HotspotSampler.Line> hotspotsSince(final long fromMillis) {
++        final HotspotSampler h = this.hotspots;
++        if (h == null) {
++            return List.of();
++        }
++        final int minutes = (int) Math.max(1L, Math.min(5L, (System.currentTimeMillis() - fromMillis + 59_999L) / 60_000L));
++        return h.top(5, minutes);
++    }
++
++    private static String placeLabel(final HotspotSampler.Line line) {
++        return "the chunk at " + HotspotView.label(line)
++            + (line.types().isEmpty() ? "" : " (" + line.types().get(0).count() + " " + line.types().get(0).type() + ")");
++    }
++
++    private void addHotspots(final IncidentReport report, final List<HotspotSampler.Line> spots) {
++        if (this.hotspots != null) {
++            report.addSection("Hotspots (top 5 chunks by entity and block entity tick time)", HotspotView.rows(spots, line -> java.util.Optional.empty()));
++        }
++    }
++
+     // ---- change tracking (data thread) ----
+ 
+     /** {@code /spaper changes} and the regression check look back this far; boots.jsonl keeps the same span. */
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index b009157ddf1e74567ff1207f37665a4835a5449b..bef1a7d4cab24fa7b4b8965f25a4e41da1b3ad0e 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -43,6 +43,13 @@ public interface DataHost {
+ 
+     boolean changeTrackingEnabled();
+ 
++    boolean hotspotsEnabled();
++
++    int hotspotSampleEveryTicks();
++
++    /** Main thread: the closest online player in {@code world} within {@code maxDistance} blocks (horizontal). */
++    java.util.Optional<String> nearestPlayer(String world, int blockX, int blockZ, int maxDistance);
++
+     /** The server's version string, as shown by /version. */
+     String serverVersion();
+ 
+diff --git a/src/main/java/com/swag617/spaper/data/HotspotSampler.java b/src/main/java/com/swag617/spaper/data/HotspotSampler.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..65bd5859a2a1132151083f49a436c59d8273c17e
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/HotspotSampler.java
+@@ -0,0 +1,147 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.Deque;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Times entity and block entity ticks on one tick in every {@code everyTicks} and charges each
++ * to its chunk. Main thread only, except {@link #top}, which copies under the lock.
++ */
++@DefaultQualifier(NonNull.class)
++public final class HotspotSampler {
++    static final int KEEP_MINUTES = 5;
++    static final int CHUNKS_PER_MINUTE = 10;
++
++    public enum Kind {
++        ENTITY, BLOCK_ENTITY
++    }
++
++    public record TypeCount(String type, int count) {
++    }
++
++    public record Line(String world, int blockX, int blockZ, double msPerTick, List<TypeCount> types) {
++    }
++
++    private record ChunkKey(String world, int x, int z) {
++    }
++
++    private static final class ChunkAcc {
++        long nanos;
++        final Map<String, Long> counts = new HashMap<>();
++
++        void add(final ChunkAcc other) {
++            this.nanos += other.nanos;
++            other.counts.forEach((type, n) -> this.counts.merge(type, n, Long::sum));
++        }
++    }
++
++    private record Minute(Map<ChunkKey, ChunkAcc> chunks, long sampledTicks) {
++    }
++
++    private final int everyTicks;
++    private final java.util.SplittableRandom random;
++    private int tickCounter;
++    private int sampleAt;
++    private boolean sampling;
++    private Map<ChunkKey, ChunkAcc> current = new HashMap<>();
++    private long currentSampledTicks;
++    private final Deque<Minute> minutes = new ArrayDeque<>();
++
++    public HotspotSampler(final int everyTicks) {
++        this(everyTicks, new java.util.SplittableRandom());
++    }
++
++    /**
++     * The sampled tick is a random one within each block of {@code everyTicks}, so the estimate
++     * does not lock onto work that repeats on the same period (activation range wake-ups every
++     * 20 ticks, plugin timers).
++     */
++    HotspotSampler(final int everyTicks, final java.util.SplittableRandom random) {
++        this.everyTicks = Math.max(1, everyTicks);
++        this.random = random;
++        this.sampleAt = random.nextInt(this.everyTicks);
++        this.sampling = this.sampleAt == 0;
++    }
++
++    /** True during exactly one tick in every block of {@code everyTicks}. */
++    public boolean sampling() {
++        return this.sampling;
++    }
++
++    public void onTickEnd() {
++        if (this.sampling) {
++            this.currentSampledTicks++;
++        }
++        this.tickCounter++;
++        if (this.tickCounter == this.everyTicks) {
++            this.tickCounter = 0;
++            this.sampleAt = this.random.nextInt(this.everyTicks);
++        }
++        this.sampling = this.tickCounter == this.sampleAt;
++    }
++
++    public void record(final String world, final int chunkX, final int chunkZ, final Kind kind, final String type, final long nanos) {
++        final ChunkAcc acc = this.current.computeIfAbsent(new ChunkKey(world, chunkX, chunkZ), k -> new ChunkAcc());
++        acc.nanos += nanos;
++        acc.counts.merge(type, 1L, Long::sum);
++    }
++
++    /** Closes the current minute, keeping its 10 costliest chunks, and drops minutes older than 5. */
++    public void rollMinute() {
++        final Map<ChunkKey, ChunkAcc> kept = new HashMap<>();
++        this.current.entrySet().stream()
++            .sorted(Comparator.comparingLong((Map.Entry<ChunkKey, ChunkAcc> e) -> e.getValue().nanos).reversed())
++            .limit(CHUNKS_PER_MINUTE)
++            .forEach(e -> kept.put(e.getKey(), e.getValue()));
++        synchronized (this.minutes) {
++            this.minutes.addLast(new Minute(kept, this.currentSampledTicks));
++            while (this.minutes.size() > KEEP_MINUTES) {
++                this.minutes.removeFirst();
++            }
++        }
++        this.current = new HashMap<>();
++        this.currentSampledTicks = 0L;
++    }
++
++    /** True once a minute has been rolled (an empty list then means nothing ticked, not "still sampling"). */
++    public boolean anyMinuteRolled() {
++        synchronized (this.minutes) {
++            return !this.minutes.isEmpty();
++        }
++    }
++
++    /** The {@code n} costliest chunks over the last {@code minutes} rolled minutes. */
++    public List<Line> top(final int n, final int minutes) {
++        final Map<ChunkKey, ChunkAcc> merged = new HashMap<>();
++        long sampledTicks = 0L;
++        synchronized (this.minutes) {
++            final List<Minute> all = new ArrayList<>(this.minutes);
++            for (final Minute m : all.subList(Math.max(0, all.size() - minutes), all.size())) {
++                sampledTicks += m.sampledTicks();
++                m.chunks().forEach((key, acc) -> merged.computeIfAbsent(key, k -> new ChunkAcc()).add(acc));
++            }
++        }
++        if (sampledTicks == 0L) {
++            return List.of();
++        }
++        final long ticks = sampledTicks;
++        final List<Line> out = new ArrayList<>();
++        merged.forEach((key, acc) -> {
++            final List<TypeCount> types = new ArrayList<>();
++            acc.counts.entrySet().stream()
++                .sorted(Map.Entry.<String, Long>comparingByValue().reversed().thenComparing(Map.Entry.comparingByKey()))
++                .limit(3)
++                .forEach(e -> types.add(new TypeCount(e.getKey(), (int) Math.round(e.getValue() / (double) ticks))));
++            out.add(new Line(key.world(), key.x() * 16 + 8, key.z() * 16 + 8, acc.nanos / 1_000_000.0 / ticks, List.copyOf(types)));
++        });
++        out.sort(Comparator.comparingDouble(Line::msPerTick).reversed());
++        return out.subList(0, Math.min(n, out.size()));
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/HotspotView.java b/src/main/java/com/swag617/spaper/data/HotspotView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b9e0661150e2d90941ffe6e57887ca253e393c3
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/HotspotView.java
+@@ -0,0 +1,51 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Optional;
++import java.util.function.Function;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** {@code /spaper hotspots} and the incident report's Hotspots section. */
++@DefaultQualifier(NonNull.class)
++public final class HotspotView {
++    private HotspotView() {
++    }
++
++    public static String label(final HotspotSampler.Line line) {
++        return line.world() + " (" + line.blockX() + ", " + line.blockZ() + ")";
++    }
++
++    public static List<String> render(final List<HotspotSampler.Line> lines, final Function<HotspotSampler.Line, Optional<String>> nearestPlayer, final boolean minuteRolled) {
++        final List<String> out = new ArrayList<>();
++        out.add("Lag hotspots, last 5 minutes (chunk centre, estimated ms per tick from entity and block entity ticks)");
++        if (lines.isEmpty()) {
++            out.add(minuteRolled
++                ? " No entity or block entity ticked in the last 5 minutes."
++                : " No hotspots measured yet (the first minute is still being sampled).");
++            return out;
++        }
++        out.addAll(rows(lines, nearestPlayer));
++        return out;
++    }
++
++    /** Rows without the header. */
++    public static List<String> rows(final List<HotspotSampler.Line> lines, final Function<HotspotSampler.Line, Optional<String>> nearestPlayer) {
++        final List<String> out = new ArrayList<>();
++        if (lines.isEmpty()) {
++            out.add(" No entity or block entity ticks were measured in this window.");
++            return out;
++        }
++        for (final HotspotSampler.Line line : lines) {
++            final List<String> types = new ArrayList<>();
++            for (final HotspotSampler.TypeCount t : line.types()) {
++                types.add(t.count() + " " + t.type());
++            }
++            final String near = nearestPlayer.apply(line).map(p -> "  near " + p).orElse("");
++            out.add(String.format(Locale.ROOT, " %-28s %6.2f ms  %s%s", label(line), line.msPerTick(), String.join(", ", types), near));
++        }
++        return out;
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+index 15dc87428f29bd2aba76565a60bf4b1b1fc18380..0da9c0f0b75198135361b953eb9558b289bdfc1b 100644
+--- a/src/test/java/com/swag617/spaper/data/FakeDataHost.java
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -35,6 +35,9 @@ final class FakeDataHost implements DataHost {
+     @Override public boolean mainThreadIoEnabled() { return false; }
+     @Override public int mainThreadIoThresholdMs() { return 20; }
+     @Override public boolean changeTrackingEnabled() { return false; }
++    @Override public boolean hotspotsEnabled() { return false; }
++    @Override public int hotspotSampleEveryTicks() { return 20; }
++    @Override public java.util.Optional<String> nearestPlayer(final String world, final int x, final int z, final int max) { return java.util.Optional.empty(); }
+     @Override public String serverVersion() { return "test"; }
+     @Override public java.util.List<PluginJar> pluginJars() { return java.util.List.of(); }
+     @Override public java.util.List<java.nio.file.Path> configFiles() { return java.util.List.of(); }
+diff --git a/src/test/java/com/swag617/spaper/data/HotspotSamplerTest.java b/src/test/java/com/swag617/spaper/data/HotspotSamplerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..06a2fa688ec3638faae33bd196a13ebf3a3d3fe7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/HotspotSamplerTest.java
+@@ -0,0 +1,127 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class HotspotSamplerTest {
++    private static final long TEN_MICROS = 10_000L; // 0.01 ms
++
++    @Test
++    void samplesOneTickInN() {
++        final HotspotSampler sampler = new HotspotSampler(20);
++        int sampled = 0;
++        for (int i = 0; i < 20; i++) {
++            if (sampler.sampling()) {
++                sampled++;
++            }
++            sampler.onTickEnd();
++        }
++        assertEquals(1, sampled);
++        int next = 0;
++        for (int i = 0; i < 40; i++) {
++            if (sampler.sampling()) {
++                next++;
++            }
++            sampler.onTickEnd();
++        }
++        assertEquals(2, next);
++    }
++
++    @Test
++    void sampledTickMovesWithinEachBlock() {
++        // A fixed phase would alias with work that runs every 20 ticks (activation range wake-ups, plugin timers).
++        final HotspotSampler sampler = new HotspotSampler(20, new java.util.SplittableRandom(42));
++        final java.util.Set<Integer> offsets = new java.util.HashSet<>();
++        for (int block = 0; block < 50; block++) {
++            int sampledAt = -1;
++            for (int i = 0; i < 20; i++) {
++                if (sampler.sampling()) {
++                    assertEquals(-1, sampledAt, "two sampled ticks in one block");
++                    sampledAt = i;
++                }
++                sampler.onTickEnd();
++            }
++            assertTrue(sampledAt >= 0, "no sampled tick in block " + block);
++            offsets.add(sampledAt);
++        }
++        assertTrue(offsets.size() >= 10, "offsets " + offsets);
++    }
++
++    /** Runs ticks until one is sampled, records into it, and ends it. */
++    private static void sampledTick(final HotspotSampler sampler, final Runnable records) {
++        while (!sampler.sampling()) {
++            sampler.onTickEnd();
++        }
++        records.run();
++        sampler.onTickEnd();
++    }
++
++    private static void twoSampledTicks(final HotspotSampler sampler) {
++        for (int t = 0; t < 2; t++) {
++            sampledTick(sampler, () -> {
++                for (int i = 0; i < 410; i++) {
++                    sampler.record("world", 0, 0, HotspotSampler.Kind.ENTITY, "villager", TEN_MICROS);
++                }
++                sampler.record("world", 5, 5, HotspotSampler.Kind.ENTITY, "zombie", TEN_MICROS);
++            });
++        }
++    }
++
++    @Test
++    void averagesAndRanks() {
++        final HotspotSampler sampler = new HotspotSampler(20);
++        twoSampledTicks(sampler);
++        sampler.rollMinute();
++        final List<HotspotSampler.Line> top = sampler.top(10, 5);
++        assertEquals(2, top.size());
++        final HotspotSampler.Line first = top.get(0);
++        assertEquals("world", first.world());
++        assertEquals(8, first.blockX());
++        assertEquals(8, first.blockZ());
++        assertEquals(4.1, first.msPerTick(), 1e-9);
++        assertEquals(List.of(new HotspotSampler.TypeCount("villager", 410)), first.types());
++        assertEquals(88, top.get(1).blockX());
++        assertEquals(0.01, top.get(1).msPerTick(), 1e-9);
++    }
++
++    @Test
++    void negativeChunkCentre() {
++        final HotspotSampler sampler = new HotspotSampler(1);
++        sampledTick(sampler, () -> sampler.record("world", -1, -2, HotspotSampler.Kind.BLOCK_ENTITY, "hopper", TEN_MICROS));
++        sampler.rollMinute();
++        final HotspotSampler.Line line = sampler.top(10, 5).get(0);
++        assertEquals(-8, line.blockX());
++        assertEquals(-24, line.blockZ());
++    }
++
++    @Test
++    void keepsFiveMinutes() {
++        final HotspotSampler sampler = new HotspotSampler(20);
++        twoSampledTicks(sampler);
++        sampler.rollMinute();
++        for (int i = 0; i < 4; i++) {
++            sampler.rollMinute();
++        }
++        assertEquals(2, sampler.top(10, 5).size(), "still inside 5 minutes");
++        sampler.rollMinute();
++        assertTrue(sampler.top(10, 5).isEmpty());
++    }
++
++    @Test
++    void unrolledMinuteIsNotShownYet() {
++        final HotspotSampler sampler = new HotspotSampler(20);
++        twoSampledTicks(sampler);
++        assertTrue(sampler.top(10, 5).isEmpty());
++    }
++
++    @Test
++    void reportsWhetherAMinuteHasRolled() {
++        final HotspotSampler sampler = new HotspotSampler(20);
++        org.junit.jupiter.api.Assertions.assertFalse(sampler.anyMinuteRolled());
++        sampler.rollMinute();
++        assertTrue(sampler.anyMinuteRolled());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/HotspotViewTest.java b/src/test/java/com/swag617/spaper/data/HotspotViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..de3e5e638f4d2f555adb28d893231eebc50a4aa7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/HotspotViewTest.java
+@@ -0,0 +1,38 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class HotspotViewTest {
++    private static final HotspotSampler.Line LINE = new HotspotSampler.Line("world", 8, 8, 4.1,
++        List.of(new HotspotSampler.TypeCount("villager", 410), new HotspotSampler.TypeCount("hopper", 12)));
++
++    @Test
++    void nearestPlayerShown() {
++        final String with = String.join("\n", HotspotView.render(List.of(LINE), l -> Optional.of("Steve"), true));
++        assertTrue(with.contains("near Steve"), with);
++        assertTrue(with.contains("world (8, 8)") && with.contains("4.10 ms") && with.contains("410 villager") && with.contains("12 hopper"), with);
++        final String without = String.join("\n", HotspotView.render(List.of(LINE), l -> Optional.empty(), true));
++        assertFalse(without.contains("near"), without);
++    }
++
++    @Test
++    void emptyAndLabel() {
++        assertTrue(HotspotView.render(List.of(), l -> Optional.empty(), false).stream().anyMatch(s -> s.contains("No hotspots")));
++        assertEquals("world (8, 8)", HotspotView.label(LINE));
++    }
++
++    @Test
++    void emptyAfterTheFirstMinuteSaysNothingTicked() {
++        final String early = String.join("\n", HotspotView.render(List.of(), l -> Optional.empty(), false));
++        assertTrue(early.contains("first minute"), early);
++        final String later = String.join("\n", HotspotView.render(List.of(), l -> Optional.empty(), true));
++        assertFalse(later.contains("first minute"), later);
++        assertTrue(later.contains("No entity or block entity ticked"), later);
++    }
++}

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:49:19 -0500
+Subject: [PATCH] Data: incident config and crash hook
+
+Adds data.incidents.* settings and calls SPaperData.onServerCrash from
+MinecraftServer.onServerCrash.
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 67785fd57e94831ef0695f277c23a11718e92c13..74ceef5d2a52ee6056ab96ef033f2368a5838640 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -169,6 +169,23 @@ public final class SPaperConfig {
+         dataPluginCostEnabled = getBoolean("data.plugin-cost.enabled", true);
+     }
+ 
++    // Data: lag incident detection and reports (spaper-data/incidents).
++    public static boolean dataIncidentsEnabled;
++    public static int dataIncidentSustainedMspt;
++    public static int dataIncidentSustainedSeconds;
++    public static int dataIncidentSpikeMs;
++    public static int dataIncidentFreezeSeconds;
++    public static int dataIncidentMaxPerDay;
++
++    private static void dataIncidents() {
++        dataIncidentsEnabled = getBoolean("data.incidents.enabled", true);
++        dataIncidentSustainedMspt = Math.max(1, getInt("data.incidents.sustained-mspt", 50));
++        dataIncidentSustainedSeconds = Math.max(5, Math.min(60, getInt("data.incidents.sustained-seconds", 10)));
++        dataIncidentSpikeMs = Math.max(100, getInt("data.incidents.spike-ms", 1000));
++        dataIncidentFreezeSeconds = Math.max(2, getInt("data.incidents.freeze-seconds", 10));
++        dataIncidentMaxPerDay = Math.max(1, getInt("data.incidents.max-per-day", 20));
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 94ccff7dfceb9163dcf2a005a4a736e9308677d9..22e9357db60c05107111d43fe8f59ee76242d9fd 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1570,6 +1570,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     protected void onServerCrash(final CrashReport report) {
++        com.swag617.spaper.SPaperData.onServerCrash(report.getException()); // SPaper - data: crash incident
+     }
+ 
+     protected void onServerExit() {

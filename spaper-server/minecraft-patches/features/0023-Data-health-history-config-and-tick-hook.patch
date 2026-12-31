@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:05:23 -0500
+Subject: [PATCH] Data: health history config and tick hook
+
+Adds data.history.enabled / data.history.retention-days and three hook lines in
+MinecraftServer: tick duration after the tallying, startup complete after the
+boot report, and shutdown (after the double-stop guard) so the partial minute
+is written.
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index fb0d7c7553f573a4ae1ff1dce5ed642671e6e0af..8c527e59033ebc139f8ddd8f701622d087fa15f2 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -153,6 +153,15 @@ public final class SPaperConfig {
+         diagnosticsBootReportEnabled = getBoolean("diagnostics.boot-report.enabled", true);
+     }
+ 
++    // Data: one health sample per minute in spaper-data/history, kept retention-days (7..30).
++    public static boolean dataHistoryEnabled;
++    public static int dataRetentionDays;
++
++    private static void dataHistory() {
++        dataHistoryEnabled = getBoolean("data.history.enabled", true);
++        dataRetentionDays = Math.max(7, Math.min(30, getInt("data.history.retention-days", 14)));
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 3e161bb5e4d33fb5dc34b1050f36694961cce129..94ccff7dfceb9163dcf2a005a4a736e9308677d9 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1011,6 +1011,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (this.hasStopped) return;
+             this.hasStopped = true;
+         }
++        com.swag617.spaper.SPaperData.shutdown(); // SPaper - data
+         if (!this.hasLoggedStop && this.isDebugging()) io.papermc.paper.util.TraceUtil.dumpTraceForThread("Server stopped"); // Paper - Debugging
+         this.shutdownThread = Thread.currentThread(); // Paper - Improved watchdog support
+         org.spigotmc.WatchdogThread.doStop(); // Paper - Improved watchdog support
+@@ -1285,6 +1286,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             final long actualDoneTimeMs = System.currentTimeMillis() - org.bukkit.craftbukkit.Main.BOOT_TIME.toEpochMilli(); // Paper - Improve startup message
+             LOGGER.info("Done ({})! For help, type \"help\"", String.format(java.util.Locale.ROOT, "%.3fs", actualDoneTimeMs / 1000.00D)); // Paper - Improve startup message
+             com.swag617.spaper.SPaperDiagnostics.onStartupComplete(); // SPaper - boot report card
++            com.swag617.spaper.SPaperData.onStartupComplete(); // SPaper - data
+             org.spigotmc.WatchdogThread.tick();
+             // Paper end
+             org.spigotmc.WatchdogThread.hasStarted = true; // Paper
+@@ -1666,6 +1668,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.aggregatedTickTimesNanos = this.aggregatedTickTimesNanos - this.tickTimesNanos[tickIndex];
+         this.aggregatedTickTimesNanos += tickTime;
+         this.tickTimesNanos[tickIndex] = tickTime;
++        com.swag617.spaper.SPaperData.onTickEnd(tickTime); // SPaper - data
+         this.smoothedTickTimeMillis = this.smoothedTickTimeMillis * 0.8F + (float)tickTime / (float)TimeUtil.NANOSECONDS_PER_MILLISECOND * 0.19999999F;
+         this.logTickMethodTime(nano);
+         profiler.pop();

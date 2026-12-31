@@ -1,0 +1,791 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:15:39 -0500
+Subject: [PATCH] Data: per-plugin tick cost (/spaper plugins)
+
+Times every plugin's sync event handlers (PaperEventManager), sync scheduler
+tasks (CraftScheduler) and Bukkit plugin commands (BukkitCommandNode) on the
+main thread, as self time: when a handler fires another event, the nested
+handlers' time is subtracted from it, so the plugin that triggers an event is
+never charged for everyone listening to it. The hooks exit from a finally so a
+throwing handler keeps the stack balanced. Costs reset when startup completes
+(plugin enable is not tick cost), the top ten per minute go into the health
+history, and /spaper plugins [1m|15m|1h] lists ms/tick, share of the tick and
+the busiest kind. Measured overhead: about 43 ns per handler call.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index fb060a8684f7572ebc4f7085ad9c3a2b070b7295..cca164048ff369561e7b42c7ac28c63a260c750b 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -56,6 +56,24 @@ public final class SPaperData implements DataHost {
+         }
+     }
+ 
++    /** Before a plugin's sync event handler, sync task or command runs (main thread). */
++    public static void costEnter() {
++        final Data d = data;
++        if (d != null) {
++            d.costEnter();
++        }
++    }
++
++    /** After it, from a {@code finally}. {@code kind}: 0 event, 1 task, 2 command. */
++    public static void costExit(final String plugin, final int kind) {
++        final Data d = data;
++        if (d != null) {
++            d.costExit(plugin, KINDS[kind]);
++        }
++    }
++
++    private static final com.swag617.spaper.data.CostKind[] KINDS = com.swag617.spaper.data.CostKind.values();
++
+     public static void shutdown() {
+         final Data d = data;
+         if (d != null) {
+@@ -101,4 +119,9 @@ public final class SPaperData implements DataHost {
+     public int retentionDays() {
+         return SPaperConfig.dataRetentionDays;
+     }
++
++    @Override
++    public boolean pluginCostEnabled() {
++        return SPaperConfig.dataPluginCostEnabled;
++    }
+ }
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 7885849bbaa43418eb1f2b244656ba6f65851530..b44646c9a9859508b4611613a4c71b1f0d371775 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -54,8 +54,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -63,6 +63,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".errors", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".report", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".history", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".plugins", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -98,11 +99,14 @@ public final class SPaperCommand extends Command {
+             if ("history".startsWith(partial)) {
+                 completions.add("history");
+             }
++            if ("plugins".startsWith(partial)) {
++                completions.add("plugins");
++            }
+             return completions;
+         }
+-        if (args.length == 2 && args[0].equalsIgnoreCase("history")) {
++        if (args.length == 2 && (args[0].equalsIgnoreCase("history") || args[0].equalsIgnoreCase("plugins"))) {
+             final List<String> completions = new ArrayList<>(4);
+-            for (final String range : List.of("1h", "24h", "7d", "30d")) {
++            for (final String range : args[0].equalsIgnoreCase("history") ? List.of("1h", "24h", "7d", "30d") : List.of("1m", "15m", "1h")) {
+                 if (range.startsWith(args[1].toLowerCase(Locale.ROOT))) {
+                     completions.add(range);
+                 }
+@@ -158,10 +162,34 @@ public final class SPaperCommand extends Command {
+             return this.executeHistory(sender, args.length > 1 ? args[1] : "24h");
+         }
+ 
++        if (args[0].equalsIgnoreCase("plugins")) {
++            if (!testPermission(sender, BASE_PERM + ".plugins")) {
++                return true;
++            }
++            return this.executePlugins(sender, args.length > 1 ? args[1] : "15m");
++        }
++
+         sender.sendMessage(text("Usage: " + this.usageMessage, RED));
+         return false;
+     }
+ 
++    private boolean executePlugins(final CommandSender sender, final String windowArg) {
++        final Data data = Data.current();
++        final com.swag617.spaper.data.PluginCostTracker costs = data == null ? null : data.costs();
++        if (costs == null) {
++            sender.sendMessage(text("Plugin cost tracking is disabled (data.plugin-cost.enabled in spaper.yml).", RED));
++            return true;
++        }
++        final java.util.Optional<com.swag617.spaper.data.PluginCostTracker.Window> window = com.swag617.spaper.data.PluginCostTracker.Window.parse(windowArg);
++        if (window.isEmpty()) {
++            sender.sendMessage(text("Usage: /spaper plugins [1m|15m|1h]", RED));
++            return true;
++        }
++        final double avgMspt = data.history().recent(window.get().minutes()).stream().mapToDouble(com.swag617.spaper.data.MinuteRecord::msptAvg).average().orElse(0.0);
++        sendDataLines(sender, com.swag617.spaper.data.PluginCostView.render(costs.top(window.get(), 15), window.get(), avgMspt));
++        return true;
++    }
++
+     private boolean executeHistory(final CommandSender sender, final String rangeArg) {
+         final Data data = Data.current();
+         if (!SPaperConfig.dataHistoryEnabled || data == null) {
+diff --git a/src/main/java/com/swag617/spaper/data/CostKind.java b/src/main/java/com/swag617/spaper/data/CostKind.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..39e4c53692c793e8f8e9784f04b40c8181c2c118
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/CostKind.java
+@@ -0,0 +1,18 @@
++package com.swag617.spaper.data;
++
++/** What kind of main-thread entry point a plugin's time was spent in. */
++public enum CostKind {
++    EVENT("events"),
++    TASK("tasks"),
++    COMMAND("commands");
++
++    private final String plural;
++
++    CostKind(final String plural) {
++        this.plural = plural;
++    }
++
++    public String plural() {
++        return this.plural;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index 9ee1d2ece40c364d7a67ccb25caa1b802f106596..78200c2a984cd6b47b4f112a0db25e556338f544 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -32,6 +32,7 @@ public final class Data {
+     private final ScheduledExecutorService executor;
+     private final HistoryStore history;
+     private final MinuteAccumulator accumulator = new MinuteAccumulator();
++    private final @Nullable PluginCostTracker costs;
+ 
+     // main thread only
+     private @Nullable Thread mainThread;
+@@ -43,6 +44,8 @@ public final class Data {
+ 
+     private Data(final DataHost host) {
+         this.host = host;
++        // install() runs on the server thread (plugin loading), which is the thread costs are counted on
++        this.costs = host.pluginCostEnabled() ? new PluginCostTracker(Thread.currentThread(), System::nanoTime) : null;
+         this.history = new HistoryStore(host.dataFolder().resolve("history"), this.zone);
+         this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
+             final Thread t = new Thread(r, "SPaper Data");
+@@ -75,8 +78,31 @@ public final class Data {
+         return this.zone;
+     }
+ 
++    public @Nullable PluginCostTracker costs() {
++        return this.costs;
++    }
++
+     /** Main thread, once, right after the "Done" line. */
+     public void onStartupComplete() {
++        if (this.costs != null) {
++            this.costs.reset(); // plugin enable and world loading are not tick cost
++        }
++    }
++
++    /** Main thread: a plugin's event handler, sync task or command is about to run. */
++    public void costEnter() {
++        final PluginCostTracker c = this.costs;
++        if (c != null) {
++            c.enter();
++        }
++    }
++
++    /** Main thread: that call finished (always called from a {@code finally}). */
++    public void costExit(final String plugin, final CostKind kind) {
++        final PluginCostTracker c = this.costs;
++        if (c != null) {
++            c.exit(plugin, kind);
++        }
+     }
+ 
+     /** Main thread, after every tick, with that tick's duration. */
+@@ -84,10 +110,15 @@ public final class Data {
+         if (this.mainThread == null) {
+             this.mainThread = Thread.currentThread();
+         }
+-        if (!this.host.historyEnabled()) {
++        if (this.costs != null) {
++            this.costs.onTick();
++        }
++        final boolean history = this.host.historyEnabled();
++        if (history) {
++            this.accumulator.onTick(tickNanos, this.host.tickingNormal());
++        } else if (this.costs == null) {
+             return;
+         }
+-        this.accumulator.onTick(tickNanos, this.host.tickingNormal());
+         final long minute = System.currentTimeMillis() / 60_000L;
+         if (this.currentMinute == 0L) {
+             this.currentMinute = minute;
+@@ -98,17 +129,30 @@ public final class Data {
+     }
+ 
+     private void handOffMinute(final long minuteStartSec) {
++        final Map<String, Double> plugins = this.costs == null ? Map.of() : topTen(this.costs.drainMinute());
++        if (!this.host.historyEnabled()) {
++            return;
++        }
+         final MinuteAccumulator.RawMinute raw = this.accumulator.drain();
+         if (raw.count() == 0) {
+             return;
+         }
+         final DataHost.HealthSample health = this.host.health();
+-        this.submit("history", () -> this.writeMinute(minuteStartSec, raw, health, Map.of()));
++        this.submit("history", () -> this.writeMinute(minuteStartSec, raw, health, plugins));
++    }
++
++    private static Map<String, Double> topTen(final Map<String, Double> msPerTick) {
++        final Map<String, Double> top = new java.util.HashMap<>();
++        msPerTick.entrySet().stream()
++            .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
++            .limit(10)
++            .forEach(e -> top.put(e.getKey(), Math.round(e.getValue() * 1000.0) / 1000.0));
++        return top;
+     }
+ 
+     /** Main thread, at the start of server shutdown: writes the partial minute and stops the data thread. */
+     public void shutdown() {
+-        if (this.host.historyEnabled() && this.currentMinute != 0L) {
++        if (this.currentMinute != 0L) {
+             this.handOffMinute(this.currentMinute * 60L);
+         }
+         this.executor.shutdown();
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index d216792d342b61617cbd964de227e21caf7067c0..931762012d40c9af05b04a14e1bce4217e3c42bb 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -29,6 +29,8 @@ public interface DataHost {
+     /** Clamped to 7..30 by the core anyway. */
+     int retentionDays();
+ 
++    boolean pluginCostEnabled();
++
+     record HealthSample(double tps, int players, int chunks, int entities) {
+     }
+ }
+diff --git a/src/main/java/com/swag617/spaper/data/PluginCostTracker.java b/src/main/java/com/swag617/spaper/data/PluginCostTracker.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e434416cfcfcf650dc5b64f4561c8a576f92339
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/PluginCostTracker.java
+@@ -0,0 +1,202 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.Deque;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Optional;
++import java.util.function.LongSupplier;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Per-plugin main-thread time, as self time: when a plugin's handler fires another event
++ * (or runs a command), the nested handlers' time is taken off the outer plugin, so the
++ * plugin that triggers an event is never blamed for everyone who listens to it.
++ *
++ * <p>Main thread only. {@link #enter()} and {@link #exit(String, CostKind)} are a thread
++ * compare, a clock read and a few array writes; calls from any other thread are ignored.
++ * Hooks must call {@code exit} in a {@code finally} so a throwing handler keeps the
++ * stack balanced.
++ */
++@DefaultQualifier(NonNull.class)
++public final class PluginCostTracker {
++    private static final int MAX_DEPTH = 64;
++    private static final int RING_MINUTES = 60;
++    private static final double NANOS_PER_MS = 1_000_000.0;
++
++    public enum Window {
++        M1("1m", 1), M15("15m", 15), H1("1h", 60);
++
++        final String label;
++        final int minutes;
++
++        Window(final String label, final int minutes) {
++            this.label = label;
++            this.minutes = minutes;
++        }
++
++        public String label() {
++            return this.label;
++        }
++
++        public int minutes() {
++            return this.minutes;
++        }
++
++        public static Optional<Window> parse(final String text) {
++            for (final Window w : values()) {
++                if (w.label.equalsIgnoreCase(text)) {
++                    return Optional.of(w);
++                }
++            }
++            return Optional.empty();
++        }
++    }
++
++    public record Line(String plugin, double msPerTick, CostKind busiest) {
++    }
++
++    private static final class Acc {
++        final long[] minuteNanos = new long[CostKind.values().length];
++        long totalNanos;
++    }
++
++    private record Snapshot(int ticks, Map<String, long[]> nanosByKind) {
++    }
++
++    private final Thread mainThread;
++    private final LongSupplier nanoTime;
++    private final long[] starts = new long[MAX_DEPTH];
++    private final long[] childNanos = new long[MAX_DEPTH];
++    private int depth;
++    private final Map<String, Acc> accs = new HashMap<>();
++    private final Deque<Snapshot> ring = new ArrayDeque<>();
++    private int minuteTicks;
++    private long cumulativeTicks;
++
++    public PluginCostTracker(final Thread mainThread, final LongSupplier nanoTime) {
++        this.mainThread = mainThread;
++        this.nanoTime = nanoTime;
++    }
++
++    public void enter() {
++        if (Thread.currentThread() != this.mainThread) {
++            return;
++        }
++        if (this.depth < MAX_DEPTH) {
++            this.starts[this.depth] = this.nanoTime.getAsLong();
++            this.childNanos[this.depth] = 0L;
++        }
++        this.depth++;
++    }
++
++    public void exit(final String plugin, final CostKind kind) {
++        if (Thread.currentThread() != this.mainThread || this.depth == 0) {
++            return;
++        }
++        this.depth--;
++        if (this.depth >= MAX_DEPTH) {
++            return; // too deep to time; the frame at MAX_DEPTH - 1 absorbs it as self time
++        }
++        final long elapsed = this.nanoTime.getAsLong() - this.starts[this.depth];
++        final long self = Math.max(0L, elapsed - this.childNanos[this.depth]);
++        if (this.depth > 0) {
++            this.childNanos[this.depth - 1] += elapsed;
++        }
++        Acc acc = this.accs.get(plugin);
++        if (acc == null) {
++            acc = new Acc();
++            this.accs.put(plugin, acc);
++        }
++        acc.minuteNanos[kind.ordinal()] += self;
++        acc.totalNanos += self;
++    }
++
++    public void onTick() {
++        this.minuteTicks++;
++        this.cumulativeTicks++;
++    }
++
++    /** Forgets everything measured so far (startup work is not tick cost). Leaves the call stack alone. */
++    public void reset() {
++        this.accs.clear();
++        this.ring.clear();
++        this.minuteTicks = 0;
++        this.cumulativeTicks = 0L;
++    }
++
++    /** Ends the current minute: returns each plugin's ms/tick for it and keeps it for {@link #top}. */
++    public Map<String, Double> drainMinute() {
++        final Map<String, long[]> snapshot = new HashMap<>();
++        final Map<String, Double> msPerTick = new HashMap<>();
++        final int ticks = this.minuteTicks;
++        for (final Map.Entry<String, Acc> e : this.accs.entrySet()) {
++            final long[] nanos = e.getValue().minuteNanos;
++            long sum = 0L;
++            for (final long n : nanos) {
++                sum += n;
++            }
++            if (sum > 0L) {
++                snapshot.put(e.getKey(), nanos.clone());
++                msPerTick.put(e.getKey(), sum / NANOS_PER_MS / Math.max(1, ticks));
++                java.util.Arrays.fill(nanos, 0L);
++            }
++        }
++        this.ring.addLast(new Snapshot(ticks, snapshot));
++        while (this.ring.size() > RING_MINUTES) {
++            this.ring.removeFirst();
++        }
++        this.minuteTicks = 0;
++        return msPerTick;
++    }
++
++    /** Total self nanos per plugin since startup completed; used to diff an incident's window. */
++    public Map<String, Long> cumulativeNanos() {
++        final Map<String, Long> out = new HashMap<>();
++        for (final Map.Entry<String, Acc> e : this.accs.entrySet()) {
++            out.put(e.getKey(), e.getValue().totalNanos);
++        }
++        return out;
++    }
++
++    public long cumulativeTicks() {
++        return this.cumulativeTicks;
++    }
++
++    /** The most expensive plugins over the last {@code w} full minutes, tick-weighted. */
++    public List<Line> top(final Window w, final int n) {
++        final List<Snapshot> all = new ArrayList<>(this.ring);
++        final List<Snapshot> window = all.subList(Math.max(0, all.size() - w.minutes), all.size());
++        int ticks = 0;
++        final Map<String, long[]> sums = new HashMap<>();
++        for (final Snapshot s : window) {
++            ticks += s.ticks();
++            for (final Map.Entry<String, long[]> e : s.nanosByKind().entrySet()) {
++                final long[] into = sums.computeIfAbsent(e.getKey(), k -> new long[CostKind.values().length]);
++                for (int i = 0; i < into.length; i++) {
++                    into[i] += e.getValue()[i];
++                }
++            }
++        }
++        final int divisor = Math.max(1, ticks);
++        final List<Line> lines = new ArrayList<>();
++        for (final Map.Entry<String, long[]> e : sums.entrySet()) {
++            long total = 0L;
++            int busiest = 0;
++            for (int i = 0; i < e.getValue().length; i++) {
++                total += e.getValue()[i];
++                if (e.getValue()[i] > e.getValue()[busiest]) {
++                    busiest = i;
++                }
++            }
++            lines.add(new Line(e.getKey(), total / NANOS_PER_MS / divisor, CostKind.values()[busiest]));
++        }
++        lines.sort(Comparator.comparingDouble(Line::msPerTick).reversed().thenComparing(l -> l.plugin().toLowerCase(Locale.ROOT)));
++        return List.copyOf(lines.subList(0, Math.min(n, lines.size())));
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/PluginCostView.java b/src/main/java/com/swag617/spaper/data/PluginCostView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dadd638739ced678421c85ec00461da44db97b0
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/PluginCostView.java
+@@ -0,0 +1,33 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Renders {@code /spaper plugins}. */
++@DefaultQualifier(NonNull.class)
++public final class PluginCostView {
++    public static final String FOOTER = "Counts main-thread events, tasks and commands. Work plugins do on their own threads is not included.";
++
++    private PluginCostView() {
++    }
++
++    /** {@code avgMsptForWindow} of 0 means unknown, and the share column is left out. */
++    public static List<String> render(final List<PluginCostTracker.Line> lines, final PluginCostTracker.Window w, final double avgMsptForWindow) {
++        final List<String> out = new ArrayList<>();
++        out.add("Plugin cost, last " + w.label() + " (ms per tick, main thread)");
++        if (lines.isEmpty()) {
++            out.add(" No plugin work recorded in this window yet.");
++        }
++        for (final PluginCostTracker.Line line : lines.subList(0, Math.min(15, lines.size()))) {
++            final String share = avgMsptForWindow > 0.0
++                ? String.format(Locale.ROOT, "%4d%%  ", Math.round(line.msPerTick() / avgMsptForWindow * 100.0))
++                : "";
++            out.add(String.format(Locale.ROOT, " %-20s %6.2f ms  %smostly %s", line.plugin(), line.msPerTick(), share, line.busiest().plural()));
++        }
++        out.add(FOOTER);
++        return out;
++    }
++}
+diff --git a/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java b/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java
+index 5c52b1563d20d7e977a5bb958c18b19dec5c365a..1ed71068a72c0bcad0abba00dcbd1e44e5cded6e 100644
+--- a/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java
++++ b/src/main/java/io/papermc/paper/command/brigadier/bukkit/BukkitCommandNode.java
+@@ -80,7 +80,15 @@ public class BukkitCommandNode extends LiteralCommandNode<CommandSourceStack> {
+             String[] args = org.apache.commons.lang3.StringUtils.split(content, ' '); // fix adjacent spaces (from console/plugins) causing empty array elements
+ 
+             // Note: we don't return the result of target.execute as thats success / failure, we return handled (true) or not handled (false)
+-            this.command.execute(sender, this.literal, Arrays.copyOfRange(args, 1, args.length));
++            // SPaper start - data: per-plugin tick cost (Bukkit plugin commands, self time)
++            final org.bukkit.plugin.Plugin spaperOwner = this.command instanceof org.bukkit.command.PluginIdentifiableCommand pic && org.bukkit.Bukkit.isPrimaryThread() ? pic.getPlugin() : null;
++            if (spaperOwner != null) com.swag617.spaper.SPaperData.costEnter();
++            try {
++                this.command.execute(sender, this.literal, Arrays.copyOfRange(args, 1, args.length));
++            } finally {
++                if (spaperOwner != null) com.swag617.spaper.SPaperData.costExit(spaperOwner.getName(), 2);
++            }
++            // SPaper end - data
+ 
+             // return true as command was handled
+             return 1;
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+index 2a298ec2c95e9cc913926324dbbf192caa38b05f..b6bdbde18d3219197e560daf94c0ff1b456958de 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+@@ -51,7 +51,15 @@ class PaperEventManager {
+             }
+ 
+             try {
+-                registration.callEvent(event);
++                // SPaper start - data: per-plugin tick cost (sync events only, self time)
++                final boolean spaperTimed = !event.isAsynchronous();
++                if (spaperTimed) com.swag617.spaper.SPaperData.costEnter();
++                try {
++                    registration.callEvent(event);
++                } finally {
++                    if (spaperTimed) com.swag617.spaper.SPaperData.costExit(registration.getPlugin().getName(), 0);
++                }
++                // SPaper end - data
+             } catch (AuthorNagException ex) {
+                 Plugin plugin = registration.getPlugin();
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index 7ffb7a210bf840009158d5e4364dad78221ded6c..e8512b575765e223f3f568c43397fa33c6f3e8cc 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -471,7 +471,14 @@ public class CraftScheduler implements BukkitScheduler {
+             if (task.isSync()) {
+                 this.currentTask = task;
+                 try {
+-                    task.run();
++                    // SPaper start - data: per-plugin tick cost (sync tasks, self time)
++                    com.swag617.spaper.SPaperData.costEnter();
++                    try {
++                        task.run();
++                    } finally {
++                        com.swag617.spaper.SPaperData.costExit(task.getOwner().getName(), 1);
++                    }
++                    // SPaper end - data
+                 } catch (final Throwable throwable) {
+                     // Paper start
+                     final String logMessage = String.format(
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+index 36beb0cac88fd4f6259bd4a231a3c1dc7a48aa40..d808d9d49d311a419573c2dae6d3877fc8f0ec07 100644
+--- a/src/test/java/com/swag617/spaper/data/FakeDataHost.java
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -11,6 +11,7 @@ final class FakeDataHost implements DataHost {
+     boolean normal = true;
+     boolean history = true;
+     int retention = 14;
++    boolean pluginCost = true;
+     final List<String> logged = new ArrayList<>();
+ 
+     FakeDataHost(final Path folder) {
+@@ -23,4 +24,5 @@ final class FakeDataHost implements DataHost {
+     @Override public synchronized void log(final String line) { this.logged.add(line); }
+     @Override public boolean historyEnabled() { return this.history; }
+     @Override public int retentionDays() { return this.retention; }
++    @Override public boolean pluginCostEnabled() { return this.pluginCost; }
+ }
+diff --git a/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java b/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a929a1b2dbab21ca685a1f06c4de9bcad13abf81
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java
+@@ -0,0 +1,140 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.atomic.AtomicLong;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class PluginCostTrackerTest {
++    private static final long MS = 1_000_000L;
++    private final AtomicLong clock = new AtomicLong();
++    private final PluginCostTracker tracker = new PluginCostTracker(Thread.currentThread(), this.clock::get);
++
++    private void at(final long ms) {
++        this.clock.set(ms * MS);
++    }
++
++    @Test
++    void selfTimeExcludesNested() {
++        at(0); this.tracker.enter();
++        at(2); this.tracker.enter();
++        at(5); this.tracker.exit("B", CostKind.EVENT);
++        at(10); this.tracker.exit("A", CostKind.TASK);
++        this.tracker.onTick();
++        final Map<String, Double> minute = this.tracker.drainMinute();
++        assertEquals(7.0, minute.get("A"), 1e-9);
++        assertEquals(3.0, minute.get("B"), 1e-9);
++    }
++
++    @Test
++    void exitInFinallyKeepsStackBalanced() {
++        at(0); this.tracker.enter();
++        at(1); this.tracker.enter();
++        at(2); this.tracker.exit("B", CostKind.EVENT);
++        at(3); this.tracker.exit("A", CostKind.EVENT);
++        this.tracker.drainMinute();
++        at(100); this.tracker.enter();
++        at(101); this.tracker.exit("C", CostKind.EVENT);
++        this.tracker.onTick();
++        assertEquals(1.0, this.tracker.drainMinute().get("C"), 1e-9);
++    }
++
++    @Test
++    void offMainThreadIgnored() throws InterruptedException {
++        final Thread other = new Thread(() -> {
++            this.tracker.enter();
++            this.tracker.exit("X", CostKind.EVENT);
++        });
++        other.start();
++        other.join();
++        this.tracker.onTick();
++        assertTrue(this.tracker.drainMinute().isEmpty());
++    }
++
++    @Test
++    void resetOnStartupComplete() {
++        at(0); this.tracker.enter();
++        at(50); this.tracker.exit("A", CostKind.EVENT);
++        this.tracker.reset();
++        at(60); this.tracker.enter();
++        at(62); this.tracker.exit("A", CostKind.EVENT);
++        this.tracker.onTick();
++        assertEquals(2.0, this.tracker.drainMinute().get("A"), 1e-9);
++        assertEquals(2L * MS, this.tracker.cumulativeNanos().get("A"));
++        assertEquals(1L, this.tracker.cumulativeTicks());
++    }
++
++    @Test
++    void msPerTickDividesByTicks() {
++        at(0); this.tracker.enter();
++        at(20); this.tracker.exit("A", CostKind.COMMAND);
++        for (int i = 0; i < 4; i++) {
++            this.tracker.onTick();
++        }
++        assertEquals(5.0, this.tracker.drainMinute().get("A"), 1e-9);
++    }
++
++    @Test
++    void windowsAverageRing() {
++        minute("A", 1, 10);
++        minute("A", 3, 10);
++        final List<PluginCostTracker.Line> top = this.tracker.top(PluginCostTracker.Window.M15, 5);
++        assertEquals(1, top.size());
++        assertEquals("A", top.get(0).plugin());
++        assertEquals(2.0, top.get(0).msPerTick(), 1e-9);
++        assertEquals(3.0, this.tracker.top(PluginCostTracker.Window.M1, 5).get(0).msPerTick(), 1e-9);
++    }
++
++    @Test
++    void busiestKindAndOrdering() {
++        at(0); this.tracker.enter(); at(1); this.tracker.exit("A", CostKind.EVENT);
++        at(2); this.tracker.enter(); at(5); this.tracker.exit("A", CostKind.TASK);
++        at(6); this.tracker.enter(); at(16); this.tracker.exit("B", CostKind.COMMAND);
++        this.tracker.onTick();
++        this.tracker.drainMinute();
++        final List<PluginCostTracker.Line> top = this.tracker.top(PluginCostTracker.Window.M1, 5);
++        assertEquals("B", top.get(0).plugin());
++        assertEquals(CostKind.COMMAND, top.get(0).busiest());
++        assertEquals(CostKind.TASK, top.get(1).busiest());
++    }
++
++    @Test
++    void deepNestingStaysBalanced() {
++        at(0);
++        for (int i = 0; i < 70; i++) {
++            this.tracker.enter();
++        }
++        for (int i = 0; i < 70; i++) {
++            this.tracker.exit("Deep", CostKind.EVENT);
++        }
++        this.tracker.drainMinute();
++        at(10); this.tracker.enter();
++        at(14); this.tracker.exit("After", CostKind.EVENT);
++        this.tracker.onTick();
++        assertEquals(4.0, this.tracker.drainMinute().get("After"), 1e-9);
++    }
++
++    @Test
++    void unbalancedExitIgnored() {
++        at(0); this.tracker.exit("Stray", CostKind.EVENT);
++        at(1); this.tracker.enter();
++        at(3); this.tracker.exit("A", CostKind.EVENT);
++        this.tracker.onTick();
++        final Map<String, Double> minute = this.tracker.drainMinute();
++        assertEquals(2.0, minute.get("A"), 1e-9);
++        assertTrue(!minute.containsKey("Stray"));
++    }
++
++    private void minute(final String plugin, final long ms, final int ticks) {
++        final long base = this.clock.get() / MS;
++        at(base); this.tracker.enter();
++        at(base + ms * ticks); this.tracker.exit(plugin, CostKind.EVENT);
++        for (int i = 0; i < ticks; i++) {
++            this.tracker.onTick();
++        }
++        this.tracker.drainMinute();
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/PluginCostViewTest.java b/src/test/java/com/swag617/spaper/data/PluginCostViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..75ca21e06b22cf2b0d8f4b62e04737ffc2f716a4
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/PluginCostViewTest.java
+@@ -0,0 +1,42 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class PluginCostViewTest {
++    private static final String FOOTER = "Counts main-thread events, tasks and commands. Work plugins do on their own threads is not included.";
++
++    @Test
++    void footerAlwaysShown() {
++        final List<String> lines = PluginCostView.render(List.of(), PluginCostTracker.Window.M15, 0.0);
++        assertEquals(FOOTER, lines.get(lines.size() - 1));
++        assertTrue(lines.stream().anyMatch(l -> l.contains("No plugin work recorded")));
++    }
++
++    @Test
++    void shareOfTick() {
++        final List<String> lines = PluginCostView.render(
++            List.of(new PluginCostTracker.Line("ItemsAdder", 5.0, CostKind.EVENT)), PluginCostTracker.Window.M15, 20.0);
++        assertEquals("Plugin cost, last 15m (ms per tick, main thread)", lines.get(0));
++        assertTrue(lines.get(1).contains("ItemsAdder") && lines.get(1).contains("5.00 ms") && lines.get(1).contains("25%")
++            && lines.get(1).contains("mostly events"), lines.get(1));
++        assertEquals(FOOTER, lines.get(lines.size() - 1));
++    }
++
++    @Test
++    void noShareWithoutAverage() {
++        final List<String> lines = PluginCostView.render(
++            List.of(new PluginCostTracker.Line("A", 1.0, CostKind.TASK)), PluginCostTracker.Window.H1, 0.0);
++        assertTrue(!lines.get(1).contains("%"), lines.get(1));
++    }
++
++    @Test
++    void parseWindow() {
++        assertEquals(PluginCostTracker.Window.M1, PluginCostTracker.Window.parse("1m").orElseThrow());
++        assertEquals(PluginCostTracker.Window.H1, PluginCostTracker.Window.parse("1H").orElseThrow());
++        assertTrue(PluginCostTracker.Window.parse("5m").isEmpty());
++    }
++}

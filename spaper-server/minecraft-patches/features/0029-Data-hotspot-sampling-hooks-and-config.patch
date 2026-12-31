@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:37:19 -0500
+Subject: [PATCH] Data: hotspot sampling hooks and config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 9052c3fec0c05ed1bd7cda92e26f3d72d8bf2178..e98c6d8d7eb2a77951746e970dd24f4e31ccb053 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -213,6 +213,15 @@ public final class SPaperConfig {
+         dataChangeTrackingEnabled = getBoolean("data.change-tracking.enabled", true);
+     }
+ 
++    // Data: time entity and block entity ticks on one tick in N and rank chunks by cost.
++    public static boolean dataHotspotsEnabled;
++    public static int dataHotspotsSampleEveryTicks;
++
++    private static void dataHotspots() {
++        dataHotspotsEnabled = getBoolean("data.hotspots.enabled", true);
++        dataHotspotsSampleEveryTicks = Math.max(1, Math.min(1200, getInt("data.hotspots.sample-every-ticks", 20)));
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 38111272ae84d15ae5643d1bda2220384e653db3..43687a326c9e24f768ffe17b1b4d337f6383fc46 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1388,6 +1388,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     // Paper end - log detailed entity tick information
+ 
+     public void tickNonPassenger(final Entity entity) {
++        final long spaperStart = com.swag617.spaper.SPaperData.hotspotStart(); // SPaper - data: lag hotspots
+         // Paper start - log detailed entity tick information
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot tick an entity off-main");
+         try {
+@@ -1416,6 +1417,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             if (currentlyTickingEntity.get() == entity) {
+                 currentlyTickingEntity.lazySet(null);
+             }
++            if (spaperStart != 0L) com.swag617.spaper.SPaperData.hotspotEntity(entity, spaperStart); // SPaper - data: lag hotspots (passengers count toward the vehicle)
+         }
+         // Paper end - log detailed entity tick information
+     }
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 9286d9bcf3ec4069e77d3133f3d7bf29b2370c5a..df6977dccab99b89cd805b66ae212e23a7c64271 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1504,7 +1504,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             if (ticker.isRemoved()) {
+                 toRemove.add(ticker); // Paper - Fix MC-117075 use removeAll
+             } else if (tickBlockEntities && this.shouldTickBlocksAt(ticker.getPos())) {
++                final long spaperStart = com.swag617.spaper.SPaperData.hotspotStart(); // SPaper - data: lag hotspots
+                 ticker.tick();
++                if (spaperStart != 0L) com.swag617.spaper.SPaperData.hotspotBlockEntity(this, ticker, spaperStart); // SPaper - data: lag hotspots
+                 // Paper start - rewrite chunk system
+                 if ((++tickedEntities & 7) == 0) {
+                     ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)(Level)(Object)this).moonrise$midTickTasks();

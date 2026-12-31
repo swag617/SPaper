@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:38:15 -0500
+Subject: [PATCH] Data: main-thread I/O config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 9cad0a8489ef77aa71f59bd1be12bb5ec1e20951..67a33cd0100c97c4f72b459fb6b985828461bada 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -197,6 +197,15 @@ public final class SPaperConfig {
+         dataFlightRecorderMaxDiskMb = Math.max(50, getInt("data.flight-recorder.max-disk-mb", 500));
+     }
+ 
++    // Data: report slow socket/file I/O on the main thread (JFR events, threshold in ms).
++    public static boolean dataMainThreadIoEnabled;
++    public static int dataMainThreadIoThresholdMs;
++
++    private static void dataMainThreadIo() {
++        dataMainThreadIoEnabled = getBoolean("data.main-thread-io.enabled", true);
++        dataMainThreadIoThresholdMs = Math.max(5, Math.min(1000, getInt("data.main-thread-io.threshold-ms", 20)));
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
