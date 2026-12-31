@@ -1,0 +1,2459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:49:19 -0500
+Subject: [PATCH] Data: incident reports (/spaper incidents)
+
+Detects lag incidents (sustained: 10 s average MSPT above 50; spike: a tick over
+1000 ms; freeze: no tick end for 10 s, from a watchdog daemon) after a 60 s
+startup grace and only while ticking is normal. An incident closes once the
+average stays below 45 for 30 s; a trigger within 2 minutes reopens it; at
+most 20 new incidents a day. Each closed incident writes
+spaper-data/incidents/<start>/report.txt: Summary with a likely-cause line
+(I/O, GC, plugin increase over its normal hour, hotspot, in that order),
+per-plugin ms/tick against normal, the health minutes before and during,
+errors that occurred, and an Afterwards section 15 minutes later. Measured
+windows end at the incident's last slow tick so the recovery wait does not
+dilute them. A freeze writes a preliminary report immediately, a crash writes
+a crash incident, and an incident still open at shutdown is reported.
+/spaper incidents lists the latest ten; /spaper incidents <id> shows one.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index cca164048ff369561e7b42c7ac28c63a260c750b..79c90c12f5372901e464141342e88c80185e6bd9 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -74,6 +74,19 @@ public final class SPaperData implements DataHost {
+ 
+     private static final com.swag617.spaper.data.CostKind[] KINDS = com.swag617.spaper.data.CostKind.values();
+ 
++    /** First line of {@code MinecraftServer.onServerCrash}: writes a crash incident (bounded to 5 s). */
++    public static void onServerCrash(final @org.checkerframework.checker.nullness.qual.Nullable Throwable cause) {
++        final Data d = data;
++        if (d == null) {
++            return;
++        }
++        try {
++            d.onServerCrash(cause);
++        } catch (final RuntimeException | LinkageError e) {
++            org.apache.logging.log4j.LogManager.getLogger("SPaper").warn("[SPaper] Crash incident report failed", e);
++        }
++    }
++
+     public static void shutdown() {
+         final Data d = data;
+         if (d != null) {
+@@ -124,4 +137,20 @@ public final class SPaperData implements DataHost {
+     public boolean pluginCostEnabled() {
+         return SPaperConfig.dataPluginCostEnabled;
+     }
++
++    @Override
++    public boolean incidentsEnabled() {
++        return SPaperConfig.dataIncidentsEnabled;
++    }
++
++    @Override
++    public com.swag617.spaper.data.IncidentDetector.Settings incidentSettings() {
++        return new com.swag617.spaper.data.IncidentDetector.Settings(SPaperConfig.dataIncidentSustainedMspt, SPaperConfig.dataIncidentSustainedSeconds,
++            SPaperConfig.dataIncidentSpikeMs, SPaperConfig.dataIncidentFreezeSeconds, SPaperConfig.dataIncidentMaxPerDay);
++    }
++
++    @Override
++    public java.util.List<com.swag617.spaper.diagnostics.PluginRef> plugins() {
++        return SPaperDiagnostics.pluginRefs();
++    }
+ }
+diff --git a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+index 44ab9b519b72f71ee22d0e6d1ac2628a431db792..67e87f821853c22a04ee99e029675a39289d3772 100644
+--- a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
++++ b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+@@ -42,6 +42,12 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
+         }
+     }
+ 
++    /** Stage 1's cached plugin list, for other SPaper hosts; empty if diagnostics did not start. */
++    public static List<PluginRef> pluginRefs() {
++        final SPaperDiagnostics host = instance;
++        return host == null ? List.of() : host.plugins();
++    }
++
+     /** Called once, right after the "Done" line. */
+     public static void onStartupComplete() {
+         final SPaperDiagnostics host = instance;
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index b44646c9a9859508b4611613a4c71b1f0d371775..6dbe416d0ceddac00acd0ed7ebf3d9b9d614454c 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -30,6 +30,7 @@ import org.bukkit.permissions.PermissionDefault;
+ import org.bukkit.plugin.Plugin;
+ import org.bukkit.plugin.PluginManager;
+ import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.checkerframework.framework.qual.DefaultQualifier;
+ 
+ import static net.kyori.adventure.text.Component.text;
+@@ -54,8 +55,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -64,6 +65,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".report", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".history", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".plugins", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".incidents", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -102,6 +104,21 @@ public final class SPaperCommand extends Command {
+             if ("plugins".startsWith(partial)) {
+                 completions.add("plugins");
+             }
++            if ("incidents".startsWith(partial)) {
++                completions.add("incidents");
++            }
++            return completions;
++        }
++        if (args.length == 2 && args[0].equalsIgnoreCase("incidents")) {
++            final Data data = Data.current();
++            final List<String> completions = new ArrayList<>();
++            if (data != null) {
++                for (final String id : data.incidents().ids(10)) {
++                    if (id.startsWith(args[1])) {
++                        completions.add(id);
++                    }
++                }
++            }
+             return completions;
+         }
+         if (args.length == 2 && (args[0].equalsIgnoreCase("history") || args[0].equalsIgnoreCase("plugins"))) {
+@@ -162,6 +179,13 @@ public final class SPaperCommand extends Command {
+             return this.executeHistory(sender, args.length > 1 ? args[1] : "24h");
+         }
+ 
++        if (args[0].equalsIgnoreCase("incidents")) {
++            if (!testPermission(sender, BASE_PERM + ".incidents")) {
++                return true;
++            }
++            return this.executeIncidents(sender, args.length > 1 ? args[1] : null);
++        }
++
+         if (args[0].equalsIgnoreCase("plugins")) {
+             if (!testPermission(sender, BASE_PERM + ".plugins")) {
+                 return true;
+@@ -173,6 +197,41 @@ public final class SPaperCommand extends Command {
+         return false;
+     }
+ 
++    /** Reads report files on the data thread, then replies (sendMessage is safe off the main thread). */
++    private boolean executeIncidents(final CommandSender sender, final @Nullable String id) {
++        final Data data = Data.current();
++        if (data == null) {
++            sender.sendMessage(text("SPaper data features did not start; see the startup log.", RED));
++            return true;
++        }
++        data.runAsync("incidents command", () -> {
++            if (id == null) {
++                final List<com.swag617.spaper.data.IncidentStore.Summary> list = data.incidents().list(10);
++                if (list.isEmpty()) {
++                    sendDataLines(sender, List.of("No incidents recorded."));
++                    return;
++                }
++                final List<String> lines = new ArrayList<>();
++                lines.add("Incidents, most recent first");
++                for (final com.swag617.spaper.data.IncidentStore.Summary s : list) {
++                    lines.add(" " + s.id() + "  " + s.type() + "  " + s.duration() + (s.hasRecording() ? "  [recording]" : "") + "  " + s.likelyCause());
++                }
++                lines.add("Details: /spaper incidents <id>, files in spaper-data/incidents/");
++                sendDataLines(sender, lines);
++            } else {
++                final java.util.Optional<List<String>> summary = data.incidents().readSummary(id);
++                if (summary.isEmpty()) {
++                    sender.sendMessage(text("No incident " + id + ". List them with /spaper incidents", RED));
++                    return;
++                }
++                final List<String> lines = new ArrayList<>(summary.get());
++                lines.add("Full report: spaper-data/incidents/" + id + "/report.txt");
++                sendDataLines(sender, lines);
++            }
++        });
++        return true;
++    }
++
+     private boolean executePlugins(final CommandSender sender, final String windowArg) {
+         final Data data = Data.current();
+         final com.swag617.spaper.data.PluginCostTracker costs = data == null ? null : data.costs();
+@@ -207,9 +266,10 @@ public final class SPaperCommand extends Command {
+         return true;
+     }
+ 
+-    /** Incident count for /spaper history; zero until incident reports exist. */
++    /** Incidents that started inside the history range (lists the incidents folder; reads no files). */
+     private int incidentCountSince(final long fromEpochSec) {
+-        return 0;
++        final Data data = Data.current();
++        return data == null ? 0 : data.incidents().countBetween(fromEpochSec, System.currentTimeMillis() / 1000L + 1L);
+     }
+ 
+     /** Players always get block characters; the console only when its encoding can print them. */
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index 78200c2a984cd6b47b4f112a0db25e556338f544..188dc1edbe43b464f93a1f1aac3b993c8220692f 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -1,14 +1,25 @@
+ package com.swag617.spaper.data;
+ 
++import com.swag617.spaper.diagnostics.Blame;
+ import com.swag617.spaper.diagnostics.Diagnostics;
+ import com.swag617.spaper.diagnostics.ErrorGroup;
++import com.swag617.spaper.diagnostics.PluginBlame;
+ import java.lang.management.GarbageCollectorMXBean;
+ import java.lang.management.ManagementFactory;
+ import java.time.LocalDate;
+ import java.time.ZoneId;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.Deque;
++import java.util.HashMap;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Locale;
+ import java.util.Map;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.ScheduledFuture;
+ import java.util.concurrent.TimeUnit;
+ import org.apache.logging.log4j.LogManager;
+ import org.apache.logging.log4j.Logger;
+@@ -33,20 +44,86 @@ public final class Data {
+     private final HistoryStore history;
+     private final MinuteAccumulator accumulator = new MinuteAccumulator();
+     private final @Nullable PluginCostTracker costs;
++    private final IncidentStore incidents;
++    private final @Nullable IncidentDetector detector;
++    private final @Nullable FreezeWatchdog watchdog;
++    private final List<GarbageCollectorMXBean> pauseCollectors;
+ 
+     // main thread only
+-    private @Nullable Thread mainThread;
++    private volatile @Nullable Thread mainThread;
+     private long currentMinute;
++    private volatile long lastTickEndMillis;
++    private volatile long gcAtLastTickEnd;
++
++    // guarded by incidentLock (main thread and the freeze watchdog)
++    private final Object incidentLock = new Object();
++    private @Nullable OpenIncident openIncident;
++    private boolean pendingSpanSnapshot;
+ 
+     // data thread only
+     private long lastGcTotal = -1L;
+     private @Nullable LocalDate lastAppendDate;
++    private final Deque<long[]> pastIncidents = new ArrayDeque<>();
++    private final Map<String, PendingAfterwards> afterwards = new HashMap<>();
++
++    /** Running totals of one incident, across the spans a reopen adds. Guarded by incidentLock. */
++    private static final class OpenIncident {
++        final IncidentEvent.Type type;
++        final long openedMillis;
++        final Map<ErrorGroup, Long> errorsAtOpen;
++        PluginCostTracker.Snapshot spanStart = PluginCostTracker.Snapshot.EMPTY;
++        long gcSpanStart;
++        long gcAtMark;
++        long spanStartMillis;
++        long pendingSpanStartMillis;
++        boolean spanOpen;
++        final Map<String, Long> pluginNanos = new HashMap<>();
++        long pluginTicks;
++        long gcMillis;
++        long wallMillis;
++
++        OpenIncident(final IncidentEvent.Type type, final long openedMillis, final Map<ErrorGroup, Long> errorsAtOpen) {
++            this.type = type;
++            this.openedMillis = openedMillis;
++            this.errorsAtOpen = errorsAtOpen;
++        }
++
++        void beginSpan(final PluginCostTracker.Snapshot start, final long gc, final long atMillis) {
++            this.spanStart = start;
++            this.gcSpanStart = gc;
++            this.gcAtMark = gc;
++            this.spanStartMillis = atMillis;
++            this.spanOpen = true;
++        }
++    }
++
++    private record PendingAfterwards(IncidentReport report, long closedMillis, ScheduledFuture<?> future) {
++    }
++
++    private record Normals(double mspt, Map<String, Double> plugins) {
++    }
+ 
+     private Data(final DataHost host) {
+         this.host = host;
+         // install() runs on the server thread (plugin loading), which is the thread costs are counted on
+         this.costs = host.pluginCostEnabled() ? new PluginCostTracker(Thread.currentThread(), System::nanoTime) : null;
+         this.history = new HistoryStore(host.dataFolder().resolve("history"), this.zone);
++        this.incidents = new IncidentStore(host.dataFolder().resolve("incidents"), this.zone);
++        final List<GarbageCollectorMXBean> collectors = new ArrayList<>();
++        for (final GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
++            if (!gc.getName().contains("Concurrent") && !gc.getName().contains("Cycles")) {
++                collectors.add(gc); // collectors reporting concurrent cycles are not pauses
++            }
++        }
++        this.pauseCollectors = List.copyOf(collectors);
++        if (host.incidentsEnabled()) {
++            final IncidentDetector.Settings settings = host.incidentSettings();
++            this.detector = new IncidentDetector(settings, this.zone);
++            this.watchdog = new FreezeWatchdog(() -> this.lastTickEndMillis, System::currentTimeMillis, settings.freezeSeconds(), this::onFreeze);
++        } else {
++            this.detector = null;
++            this.watchdog = null;
++        }
+         this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
+             final Thread t = new Thread(r, "SPaper Data");
+             t.setDaemon(true);
+@@ -60,8 +137,10 @@ public final class Data {
+             return existing;
+         }
+         final Data data = new Data(host);
+-        data.executor.scheduleAtFixedRate(() -> data.safely("history maintenance",
+-            () -> data.history.maintain(LocalDate.now(data.zone), host.retentionDays())), 0L, 24L, TimeUnit.HOURS);
++        data.executor.scheduleAtFixedRate(() -> data.safely("maintenance", () -> {
++            data.history.maintain(LocalDate.now(data.zone), host.retentionDays());
++            data.incidents.maintain(LocalDate.now(data.zone), host.retentionDays());
++        }), 0L, 24L, TimeUnit.HOURS);
+         current = data;
+         return data;
+     }
+@@ -82,11 +161,27 @@ public final class Data {
+         return this.costs;
+     }
+ 
++    public IncidentStore incidents() {
++        return this.incidents;
++    }
++
++    /** Runs {@code job} on the data thread (for commands that read files). */
++    public void runAsync(final String what, final Runnable job) {
++        this.submit(what, job);
++    }
++
+     /** Main thread, once, right after the "Done" line. */
+     public void onStartupComplete() {
+         if (this.costs != null) {
+             this.costs.reset(); // plugin enable and world loading are not tick cost
+         }
++        if (this.detector != null && this.watchdog != null) {
++            this.gcAtLastTickEnd = this.gcPauseTotal();
++            synchronized (this.incidentLock) {
++                this.detector.startupComplete(System.currentTimeMillis());
++            }
++            this.watchdog.start();
++        }
+     }
+ 
+     /** Main thread: a plugin's event handler, sync task or command is about to run. */
+@@ -110,16 +205,21 @@ public final class Data {
+         if (this.mainThread == null) {
+             this.mainThread = Thread.currentThread();
+         }
+-        if (this.costs != null) {
++        final long now = System.currentTimeMillis();
++        final boolean normal = this.host.tickingNormal();
++        if (this.detector != null) {
++            this.incidentTick(this.detector, now, tickNanos, normal);
++        } else if (this.costs != null) {
+             this.costs.onTick();
+         }
++        this.lastTickEndMillis = now;
+         final boolean history = this.host.historyEnabled();
+         if (history) {
+-            this.accumulator.onTick(tickNanos, this.host.tickingNormal());
++            this.accumulator.onTick(tickNanos, normal);
+         } else if (this.costs == null) {
+             return;
+         }
+-        final long minute = System.currentTimeMillis() / 60_000L;
++        final long minute = now / 60_000L;
+         if (this.currentMinute == 0L) {
+             this.currentMinute = minute;
+         } else if (minute != this.currentMinute) {
+@@ -150,11 +250,29 @@ public final class Data {
+         return top;
+     }
+ 
+-    /** Main thread, at the start of server shutdown: writes the partial minute and stops the data thread. */
++    /**
++     * Main thread, at the start of server shutdown: writes the partial minute, reports an incident
++     * still open (a restart because of lag is when that report matters most), appends what exists
++     * of pending "Afterwards" sections, and stops the data thread.
++     */
+     public void shutdown() {
++        if (this.watchdog != null) {
++            this.watchdog.stop();
++        }
+         if (this.currentMinute != 0L) {
+             this.handOffMinute(this.currentMinute * 60L);
+         }
++        if (this.detector != null) {
++            synchronized (this.incidentLock) {
++                final OpenIncident inc = this.openIncident;
++                for (final IncidentEvent e : this.detector.closeNow(System.currentTimeMillis())) {
++                    if (e instanceof IncidentEvent.Closed closed && inc != null) {
++                        this.closeIncident(inc, closed);
++                    }
++                }
++            }
++            this.submit("incident afterwards", this::flushAfterwards);
++        }
+         this.executor.shutdown();
+         try {
+             this.executor.awaitTermination(5L, TimeUnit.SECONDS);
+@@ -163,8 +281,385 @@ public final class Data {
+         }
+     }
+ 
++    // ---- incidents: main thread and freeze watchdog ----
++
++    private void incidentTick(final IncidentDetector d, final long now, final long tickNanos, final boolean normal) {
++        final long gcNow = this.gcPauseTotal();
++        synchronized (this.incidentLock) {
++            OpenIncident inc = this.openIncident;
++            if (inc != null && this.pendingSpanSnapshot) {
++                // a freeze opened or resumed the incident from the watchdog; the frozen tick is the current one
++                inc.beginSpan(this.costsAtTickStart(), this.gcAtLastTickEnd, inc.pendingSpanStartMillis);
++                this.pendingSpanSnapshot = false;
++            }
++            final List<IncidentEvent> events = d.onTick(now, tickNanos, normal);
++            for (final IncidentEvent e : events) {
++                if (e instanceof IncidentEvent.Opened opened) {
++                    inc = new OpenIncident(opened.type(), opened.atMillis(), errorTotals());
++                    inc.beginSpan(this.costsAtTickStart(), this.gcAtLastTickEnd, opened.atMillis());
++                    this.openIncident = inc;
++                    this.pendingSpanSnapshot = false;
++                    this.host.log(this.openLine(opened.type(), tickNanos / 1_000_000L));
++                } else if (e instanceof IncidentEvent.Resumed resumed && inc != null) {
++                    inc.beginSpan(this.costsAtTickStart(), this.gcAtLastTickEnd, resumed.atMillis());
++                }
++            }
++            if (this.costs != null) {
++                this.costs.onTick();
++            }
++            if (inc != null && d.extendedLastTick()) {
++                if (this.costs != null) {
++                    this.costs.mark();
++                }
++                inc.gcAtMark = gcNow;
++            }
++            for (final IncidentEvent e : events) {
++                if (e instanceof IncidentEvent.Closed closed && inc != null) {
++                    this.closeIncident(inc, closed);
++                }
++            }
++            if (d.takeCapNotice()) {
++                this.host.log(this.capLine());
++            }
++        }
++        this.gcAtLastTickEnd = gcNow;
++    }
++
++    /** Freeze watchdog thread. The tracker is main-thread only, so its snapshot waits for the next tick end. */
++    private void onFreeze(final long sinceMillis) {
++        final IncidentDetector d = this.detector;
++        if (d == null) {
++            return;
++        }
++        final long now = System.currentTimeMillis();
++        synchronized (this.incidentLock) {
++            for (final IncidentEvent e : d.onFreeze(now, sinceMillis)) {
++                if (e instanceof IncidentEvent.Opened opened) {
++                    final OpenIncident inc = new OpenIncident(IncidentEvent.Type.FREEZE, opened.atMillis(), errorTotals());
++                    inc.pendingSpanStartMillis = opened.atMillis();
++                    this.openIncident = inc;
++                    this.pendingSpanSnapshot = true;
++                    this.host.log(this.openLine(IncidentEvent.Type.FREEZE, sinceMillis));
++                    this.submit("freeze report", () -> this.writePreliminaryFreeze(opened.atMillis(), now, sinceMillis));
++                } else if (e instanceof IncidentEvent.Resumed resumed && this.openIncident != null) {
++                    this.openIncident.pendingSpanStartMillis = resumed.atMillis();
++                    this.pendingSpanSnapshot = true;
++                }
++            }
++            if (d.takeCapNotice()) {
++                this.host.log(this.capLine());
++            }
++        }
++    }
++
++    /** Under incidentLock: folds the finished span into the incident and hands the report to the data thread. */
++    private void closeIncident(final OpenIncident inc, final IncidentEvent.Closed closed) {
++        if (inc.spanOpen) {
++            final PluginCostTracker.Snapshot mark = this.costs != null && Thread.currentThread() == this.mainThread
++                ? this.costs.marked() : inc.spanStart;
++            PluginCostTracker.Snapshot.minus(mark, inc.spanStart).forEach((plugin, nanos) -> inc.pluginNanos.merge(plugin, nanos, Long::sum));
++            inc.pluginTicks += Math.max(0L, mark.ticks() - inc.spanStart.ticks());
++            inc.gcMillis += Math.max(0L, inc.gcAtMark - inc.gcSpanStart);
++            inc.wallMillis += Math.max(0L, closed.closedMillis() - inc.spanStartMillis);
++            inc.spanOpen = false;
++        }
++        final List<IncidentReport.ErrorLine> errors = errorDiff(inc.errorsAtOpen);
++        final Map<String, Long> nanos = Map.copyOf(inc.pluginNanos);
++        final long ticks = inc.pluginTicks;
++        final long gc = inc.gcMillis;
++        final long wall = inc.wallMillis;
++        final boolean costsOn = this.costs != null;
++        this.submit("incident report", () -> this.writeIncidentReport(closed, nanos, ticks, gc, wall, errors, costsOn));
++    }
++
++    /**
++     * The server's crash path (usually the main thread). Writes a crash incident on a separate
++     * thread and waits at most 5 s for it, since the server is going down.
++     */
++    public void onServerCrash(final @Nullable Throwable cause) {
++        final IncidentDetector d = this.detector;
++        if (d == null) {
++            return;
++        }
++        final long now = System.currentTimeMillis();
++        final IncidentEvent.Closed closed;
++        synchronized (this.incidentLock) {
++            closed = (IncidentEvent.Closed) d.onCrash(now).get(1);
++        }
++        final List<PluginCostTracker.Line> lastMinute = this.costs != null && Thread.currentThread() == this.mainThread
++            ? this.costs.top(PluginCostTracker.Window.M1, 15) : List.of();
++        final Thread writer = new Thread(() -> this.safely("crash report", () -> this.writeCrashReport(closed, cause, lastMinute)), "SPaper Crash Report");
++        writer.setDaemon(true);
++        writer.start();
++        try {
++            writer.join(5000L);
++        } catch (final InterruptedException e) {
++            Thread.currentThread().interrupt();
++        }
++    }
++
++    private PluginCostTracker.Snapshot costsAtTickStart() {
++        return this.costs == null ? PluginCostTracker.Snapshot.EMPTY : this.costs.atTickStart();
++    }
++
++    private long gcPauseTotal() {
++        long total = 0L;
++        for (final GarbageCollectorMXBean gc : this.pauseCollectors) {
++            total += Math.max(0L, gc.getCollectionTime());
++        }
++        return total;
++    }
++
++    private String openLine(final IncidentEvent.Type type, final long millis) {
++        final IncidentDetector.Settings s = this.host.incidentSettings();
++        final String stats = switch (type) {
++            case SPIKE -> String.format(Locale.ROOT, "one tick took %,d ms", millis);
++            case SUSTAINED -> String.format(Locale.ROOT, "average MSPT %.1f over the last %d s",
++                this.detector == null ? 0.0 : this.detector.windowAvgMs(), s.sustainedSeconds());
++            case FREEZE -> String.format(Locale.ROOT, "no tick has finished for %d s", millis / 1000L);
++            case CRASH -> "the server crashed";
++        };
++        return "[SPaper] Lag incident started (" + type.label() + "): " + stats + ". A report will be written when it ends.";
++    }
++
++    private String capLine() {
++        return "[SPaper] " + this.host.incidentSettings().maxPerDay()
++            + " incidents recorded today, the daily limit (data.incidents.max-per-day). Detection is paused until midnight.";
++    }
++
++    String describe(final IncidentEvent.Type type) {
++        final IncidentDetector.Settings s = this.host.incidentSettings();
++        return switch (type) {
++            case SUSTAINED -> String.format(Locale.ROOT, "sustained (average MSPT above %s for %d s)", trim(s.sustainedMspt()), s.sustainedSeconds());
++            case SPIKE -> String.format(Locale.ROOT, "spike (one tick took over %,d ms)", s.spikeMs());
++            case FREEZE -> String.format(Locale.ROOT, "freeze (no tick finished for %d s)", s.freezeSeconds());
++            case CRASH -> "crash (the server stopped with an error)";
++        };
++    }
++
++    private static String trim(final double v) {
++        return v == Math.rint(v) ? Long.toString((long) v) : Double.toString(v);
++    }
++
++    private static Map<ErrorGroup, Long> errorTotals() {
++        final Diagnostics diagnostics = Diagnostics.current();
++        if (diagnostics == null) {
++            return Map.of();
++        }
++        final Map<ErrorGroup, Long> totals = new IdentityHashMap<>();
++        for (final ErrorGroup group : diagnostics.groups().all()) {
++            totals.put(group, group.total());
++        }
++        return totals;
++    }
++
++    private static List<IncidentReport.ErrorLine> errorDiff(final Map<ErrorGroup, Long> atOpen) {
++        final Diagnostics diagnostics = Diagnostics.current();
++        if (diagnostics == null) {
++            return List.of();
++        }
++        final List<IncidentReport.ErrorLine> out = new ArrayList<>();
++        for (final ErrorGroup group : diagnostics.groups().all()) {
++            final long count = group.total() - atOpen.getOrDefault(group, 0L);
++            if (count > 0L) {
++                out.add(new IncidentReport.ErrorLine(group.label(), group.plugin(), group.exceptionSimpleName(), count));
++            }
++        }
++        out.sort(Comparator.comparingLong(IncidentReport.ErrorLine::count).reversed());
++        return List.copyOf(out.subList(0, Math.min(15, out.size())));
++    }
++
+     // ---- data thread ----
+ 
++    private void writeIncidentReport(final IncidentEvent.Closed closed, final Map<String, Long> pluginNanos, final long pluginTicks,
++                                     final long gcMillis, final long wallMillis, final List<IncidentReport.ErrorLine> errors,
++                                     final boolean costsOn) {
++        final String id = this.incidents.idFor(closed.openedMillis());
++        final Normals normals = this.normalsBefore(closed.openedMillis());
++        final Map<String, Double> during = new HashMap<>();
++        pluginNanos.forEach((plugin, nanos) -> during.put(plugin, nanos / 1_000_000.0 / Math.max(1L, pluginTicks)));
++        final List<IncidentReport.PluginLine> lines = new ArrayList<>();
++        final Map<String, Double> increases = new HashMap<>();
++        during.forEach((plugin, ms) -> {
++            final double usual = normals.plugins().getOrDefault(plugin, 0.0);
++            lines.add(new IncidentReport.PluginLine(plugin, ms, usual));
++            increases.put(plugin, ms - usual);
++        });
++        final LikelyCause.Decision decision = LikelyCause.decision(new LikelyCause.Inputs(
++            closed.avgMspt(), normals.mspt(), wallMillis, gcMillis, increases, Map.of(), List.of()));
++        String cause = decision.sentence();
++        if (decision.plugin() != null) {
++            cause += String.format(Locale.ROOT, " (%.1f ms/tick, usually %.1f)",
++                during.getOrDefault(decision.plugin(), 0.0), normals.plugins().getOrDefault(decision.plugin(), 0.0));
++        }
++        final IncidentReport report = new IncidentReport(id, closed.type(), this.describe(closed.type()), closed.openedMillis(),
++            closed.closedMillis(), closed.avgMspt(), normals.mspt(), closed.worstTickMs(), closed.lowestTps(), cause, this.zone, false);
++        if (costsOn) {
++            report.plugins(lines);
++        } else {
++            report.pluginsUnavailable("Plugin cost tracking is off (data.plugin-cost.enabled in spaper.yml).");
++        }
++        report.health(this.minutesBetween(closed.openedMillis() - 15L * 60_000L, closed.closedMillis()));
++        report.errors(errors);
++        this.incidents.write(report);
++        this.pastIncidents.addLast(new long[] {closed.openedMillis(), closed.closedMillis()});
++        while (this.pastIncidents.size() > 50) {
++            this.pastIncidents.removeFirst();
++        }
++        this.host.log(String.format(Locale.ROOT, "[SPaper] Lag incident: MSPT averaged %.0f for %s. %s Report: spaper-data/incidents/%s/report.txt",
++            closed.avgMspt(), IncidentReport.duration(closed.closedMillis() - closed.openedMillis()), withPeriod(cause), id));
++        this.scheduleAfterwards(report, closed.closedMillis());
++    }
++
++    private void writePreliminaryFreeze(final long openedMillis, final long nowMillis, final long sinceMillis) {
++        final String id = this.incidents.idFor(openedMillis);
++        final IncidentReport report = new IncidentReport(id, IncidentEvent.Type.FREEZE, this.describe(IncidentEvent.Type.FREEZE), openedMillis,
++            nowMillis, Double.NaN, this.normalsBefore(openedMillis).mspt(), sinceMillis, 0.0,
++            "Cause: not known yet. Paper's thread dumps in the console show where the server is stuck.", this.zone, true)
++            .pluginsUnavailable("Not available until the server recovers.")
++            .health(this.minutesBetween(openedMillis - 15L * 60_000L, nowMillis))
++            .errorsUnavailable("Not available until the server recovers.");
++        this.incidents.write(report);
++        this.host.log("[SPaper] Preliminary freeze report: spaper-data/incidents/" + id + "/report.txt");
++    }
++
++    private void writeCrashReport(final IncidentEvent.Closed closed, final @Nullable Throwable cause, final List<PluginCostTracker.Line> lastMinute) {
++        final String id = this.incidents.idFor(closed.openedMillis());
++        final Normals normals = this.normalsBefore(closed.openedMillis());
++        String sentence = "Cause: see the Crash section below.";
++        if (cause != null) {
++            final Blame blame = PluginBlame.blame(null, null, cause, this.host.plugins());
++            if (blame.confidence() != Blame.Confidence.NONE) {
++                sentence = "Likely cause: " + blame.plugin() + " (its code is in the crash's stack trace)";
++            }
++        }
++        final IncidentReport report = new IncidentReport(id, IncidentEvent.Type.CRASH, this.describe(IncidentEvent.Type.CRASH), closed.openedMillis(),
++            closed.closedMillis(), closed.avgMspt(), normals.mspt(), closed.worstTickMs(), closed.lowestTps(), sentence, this.zone, false);
++        final List<IncidentReport.PluginLine> lines = new ArrayList<>();
++        for (final PluginCostTracker.Line line : lastMinute) {
++            lines.add(new IncidentReport.PluginLine(line.plugin(), line.msPerTick(), normals.plugins().getOrDefault(line.plugin(), 0.0)));
++        }
++        report.plugins(lines);
++        report.health(this.minutesBetween(closed.openedMillis() - 15L * 60_000L, closed.closedMillis()));
++        report.errors(newErrorsSince(closed.openedMillis() - 15L * 60_000L));
++        final List<String> trace = new ArrayList<>();
++        if (cause == null) {
++            trace.add(" No exception was passed to the crash handler.");
++        } else {
++            @Nullable Throwable t = cause;
++            int depth = 0;
++            while (t != null && depth < 4) {
++                trace.add((depth == 0 ? " " : " Caused by: ") + t);
++                final StackTraceElement[] frames = t.getStackTrace();
++                for (int i = 0; i < Math.min(depth == 0 ? 30 : 10, frames.length); i++) {
++                    trace.add("   at " + frames[i]);
++                }
++                t = t.getCause() == t ? null : t.getCause();
++                depth++;
++            }
++        }
++        trace.add(" The full vanilla crash report is in the crash-reports folder.");
++        report.addSection("Crash", trace);
++        this.incidents.write(report);
++        this.host.log("[SPaper] Crash incident written: spaper-data/incidents/" + id + "/report.txt");
++    }
++
++    private static List<IncidentReport.ErrorLine> newErrorsSince(final long fromMillis) {
++        final Diagnostics diagnostics = Diagnostics.current();
++        if (diagnostics == null) {
++            return List.of();
++        }
++        final List<IncidentReport.ErrorLine> out = new ArrayList<>();
++        for (final ErrorGroup group : diagnostics.groups().all()) {
++            if (group.firstSeenMillis() >= fromMillis) {
++                out.add(new IncidentReport.ErrorLine(group.label(), group.plugin(), group.exceptionSimpleName(), group.total()));
++            }
++        }
++        out.sort(Comparator.comparingLong(IncidentReport.ErrorLine::count).reversed());
++        return List.copyOf(out.subList(0, Math.min(15, out.size())));
++    }
++
++    /** Tick-weighted (by TPS) averages over the hour before {@code openedMillis}, skipping paused minutes and other incidents. */
++    private Normals normalsBefore(final long openedMillis) {
++        final long openSec = openedMillis / 1000L;
++        double weight = 0.0;
++        double mspt = 0.0;
++        final Map<String, Double> plugins = new HashMap<>();
++        for (final MinuteRecord r : this.history.recent(120)) {
++            if (r.t() < openSec - 3600L || r.t() + 60L > openSec || r.paused() || this.insidePastIncident(r.t())) {
++                continue;
++            }
++            final double w = Math.max(0.1, r.tps());
++            weight += w;
++            mspt += w * r.msptAvg();
++            r.plugins().forEach((plugin, ms) -> plugins.merge(plugin, w * ms, Double::sum));
++        }
++        if (weight == 0.0) {
++            return new Normals(0.0, Map.of());
++        }
++        final double total = weight;
++        plugins.replaceAll((plugin, sum) -> sum / total);
++        return new Normals(mspt / total, plugins);
++    }
++
++    private boolean insidePastIncident(final long minuteStartSec) {
++        for (final long[] range : this.pastIncidents) {
++            if (minuteStartSec * 1000L < range[1] && (minuteStartSec + 60L) * 1000L > range[0]) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Minute records overlapping [fromMillis, toMillis] from the in-memory ring. */
++    private List<MinuteRecord> minutesBetween(final long fromMillis, final long toMillis) {
++        final List<MinuteRecord> out = new ArrayList<>();
++        for (final MinuteRecord r : this.history.recent(120)) {
++            if ((r.t() + 60L) * 1000L > fromMillis && r.t() * 1000L <= toMillis) {
++                out.add(r);
++            }
++        }
++        return out;
++    }
++
++    private void scheduleAfterwards(final IncidentReport report, final long closedMillis) {
++        final PendingAfterwards previous = this.afterwards.remove(report.id());
++        if (previous != null) {
++            previous.future().cancel(false);
++        }
++        final ScheduledFuture<?> future = this.executor.schedule(
++            () -> this.safely("incident afterwards", () -> this.runAfterwards(report.id())), 15L, TimeUnit.MINUTES);
++        this.afterwards.put(report.id(), new PendingAfterwards(report, closedMillis, future));
++    }
++
++    private void runAfterwards(final String id) {
++        final PendingAfterwards pending = this.afterwards.remove(id);
++        if (pending == null) {
++            return;
++        }
++        final List<MinuteRecord> after = new ArrayList<>();
++        for (final MinuteRecord r : this.minutesBetween(pending.closedMillis(), pending.closedMillis() + 15L * 60_000L)) {
++            if (r.t() * 1000L >= pending.closedMillis() - 1000L) { // minutes that start after the close
++                after.add(r);
++            }
++        }
++        this.incidents.appendAfterwards(id, pending.report().renderAfterwards(after));
++    }
++
++    private void flushAfterwards() {
++        for (final String id : List.copyOf(this.afterwards.keySet())) {
++            final PendingAfterwards pending = this.afterwards.get(id);
++            if (pending != null) {
++                pending.future().cancel(false);
++            }
++            this.runAfterwards(id);
++        }
++    }
++
++    private static String withPeriod(final String sentence) {
++        return sentence.endsWith(".") ? sentence : sentence + ".";
++    }
++
+     private void writeMinute(final long minuteStartSec, final MinuteAccumulator.RawMinute raw, final DataHost.HealthSample health,
+                              final Map<String, Double> plugins) {
+         final TickStats stats = TickStats.of(raw);
+@@ -185,14 +680,7 @@ public final class Data {
+ 
+     /** GC pause time since the last call; collectors that report concurrent cycles rather than pauses are skipped. */
+     private long gcDeltaMillis() {
+-        long total = 0L;
+-        for (final GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+-            final String name = gc.getName();
+-            if (name.contains("Concurrent") || name.contains("Cycles")) {
+-                continue;
+-            }
+-            total += Math.max(0L, gc.getCollectionTime());
+-        }
++        final long total = this.gcPauseTotal();
+         final long delta = this.lastGcTotal < 0L ? 0L : Math.max(0L, total - this.lastGcTotal);
+         this.lastGcTotal = total;
+         return delta;
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index 931762012d40c9af05b04a14e1bce4217e3c42bb..933b23d5d85e876d8129b88326d5352dd20523aa 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -31,6 +31,13 @@ public interface DataHost {
+ 
+     boolean pluginCostEnabled();
+ 
++    boolean incidentsEnabled();
++
++    IncidentDetector.Settings incidentSettings();
++
++    /** Installed plugins, for blaming a crash's stack trace (Stage 1's plugin list). */
++    java.util.List<com.swag617.spaper.diagnostics.PluginRef> plugins();
++
+     record HealthSample(double tps, int players, int chunks, int entities) {
+     }
+ }
+diff --git a/src/main/java/com/swag617/spaper/data/FreezeWatchdog.java b/src/main/java/com/swag617/spaper/data/FreezeWatchdog.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b6d3dfbf0b11c4ca3f93a6aa51103b444c8ea38
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/FreezeWatchdog.java
+@@ -0,0 +1,71 @@
++package com.swag617.spaper.data;
++
++import java.util.function.Consumer;
++import java.util.function.LongSupplier;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Daemon thread that notices when no tick has finished for {@code freezeSeconds}. Fires once
++ * per freeze: the next freeze is a new last-tick-end value.
++ */
++@DefaultQualifier(NonNull.class)
++public final class FreezeWatchdog {
++    private final LongSupplier lastTickEndMillis;
++    private final LongSupplier now;
++    private final long freezeMillis;
++    private final Consumer<Long> onFreeze;
++    private volatile @Nullable Thread thread;
++    private long firedFor = -1L;
++
++    public FreezeWatchdog(final LongSupplier lastTickEndMillis, final LongSupplier now, final int freezeSeconds, final Consumer<Long> onFreeze) {
++        this.lastTickEndMillis = lastTickEndMillis;
++        this.now = now;
++        this.freezeMillis = freezeSeconds * 1000L;
++        this.onFreeze = onFreeze;
++    }
++
++    public synchronized void start() {
++        if (this.thread != null) {
++            return;
++        }
++        final Thread t = new Thread(this::run, "SPaper Freeze Watchdog");
++        t.setDaemon(true);
++        this.thread = t;
++        t.start();
++    }
++
++    public synchronized void stop() {
++        final Thread t = this.thread;
++        this.thread = null;
++        if (t != null) {
++            t.interrupt();
++        }
++    }
++
++    private void run() {
++        while (this.thread == Thread.currentThread()) {
++            try {
++                Thread.sleep(1000L);
++            } catch (final InterruptedException e) {
++                return;
++            }
++            if (this.thread == Thread.currentThread()) {
++                this.check();
++            }
++        }
++    }
++
++    void check() {
++        final long last = this.lastTickEndMillis.getAsLong();
++        if (last <= 0L || last == this.firedFor) {
++            return;
++        }
++        final long since = this.now.getAsLong() - last;
++        if (since >= this.freezeMillis) {
++            this.firedFor = last;
++            this.onFreeze.accept(since);
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/IncidentDetector.java b/src/main/java/com/swag617/spaper/data/IncidentDetector.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef42158fd3420537d72badbb902a757bbf02c591
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IncidentDetector.java
+@@ -0,0 +1,327 @@
++package com.swag617.spaper.data;
++
++import java.time.Instant;
++import java.time.LocalDate;
++import java.time.ZoneId;
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Decides when a lag incident starts and ends. Pure: every time is passed in, so it is driven
++ * the same way by the server and by tests. Not thread-safe; the caller holds one lock around
++ * {@link #onTick}, {@link #onFreeze} and {@link #onCrash}.
++ *
++ * <p>An incident's measured window runs from its open to its last slow tick (a tick of at
++ * least {@value #CLOSE_MSPT} ms, a spike, or the tick that ends a freeze). It closes once the
++ * 10 s average has stayed below {@value #CLOSE_MSPT} for 30 s.
++ */
++@DefaultQualifier(NonNull.class)
++public final class IncidentDetector {
++    static final double CLOSE_MSPT = 45.0;
++    static final long CLOSE_AFTER_MILLIS = 30_000L;
++    static final long REOPEN_WINDOW_MILLIS = 120_000L;
++    static final long GRACE_MILLIS = 60_000L;
++    private static final int MAX_WINDOW_TICKS = 8192;
++
++    public record Settings(double sustainedMspt, int sustainedSeconds, long spikeMs, int freezeSeconds, int maxPerDay) {
++    }
++
++    private enum State { IDLE, OPEN, CLOSED_RECENT }
++
++    private final Settings settings;
++    private final ZoneId zone;
++    /** The averaging window is the sustained trigger's length (10 s by default). */
++    private final long windowMillis;
++    private long startupMillis = -1L;
++
++    // ticks that ended in the last 10 s: ring of (end millis, nanos)
++    private long[] ends = new long[256];
++    private long[] nanos = new long[256];
++    private int head;
++    private int size;
++    private long windowNanos;
++    private long windowStart = -1L;
++    private boolean lastNormal = true;
++
++    private State state = State.IDLE;
++    private IncidentEvent.Type type = IncidentEvent.Type.SUSTAINED;
++    private long openedMillis;
++    private long runSum;
++    private long runCount;
++    private long spanSum;
++    private long spanCount;
++    private long doneSum;
++    private long doneCount;
++    private long lastSlowMillis;
++    private long closedAtMillis;
++    private double worstMs;
++    private double lowestTps;
++    private long recoveringSince = -1L;
++    private boolean freezeActive;
++    private boolean extended;
++
++    private @Nullable LocalDate day;
++    private int openedToday;
++    private boolean capNotified;
++    private boolean capNoticePending;
++
++    public IncidentDetector(final Settings settings, final ZoneId zone) {
++        this.settings = settings;
++        this.zone = zone;
++        this.windowMillis = settings.sustainedSeconds() * 1000L;
++    }
++
++    public Settings settings() {
++        return this.settings;
++    }
++
++    public void startupComplete(final long nowMillis) {
++        this.startupMillis = nowMillis;
++    }
++
++    public boolean open() {
++        return this.state == State.OPEN;
++    }
++
++    /** True when the last {@link #onTick} was a slow tick of an open incident (the caller marks its counters). */
++    public boolean extendedLastTick() {
++        return this.extended;
++    }
++
++    /** True once per day, the first time the daily cap stops an incident from opening. */
++    public boolean takeCapNotice() {
++        final boolean pending = this.capNoticePending;
++        this.capNoticePending = false;
++        return pending;
++    }
++
++    public double windowAvgMs() {
++        return this.size == 0 ? 0.0 : this.windowNanos / 1_000_000.0 / this.size;
++    }
++
++    public List<IncidentEvent> onTick(final long now, final long tickNanos, final boolean normal) {
++        this.extended = false;
++        if (this.startupMillis < 0L) {
++            return List.of();
++        }
++        if (!normal) {
++            this.lastNormal = false;
++            return List.of();
++        }
++        final double tickMs = tickNanos / 1_000_000.0;
++        if (!this.lastNormal || this.windowStart < 0L) {
++            this.head = 0;
++            this.size = 0;
++            this.windowNanos = 0L;
++            this.windowStart = now - tickNanos / 1_000_000L;
++            this.lastNormal = true;
++        }
++        this.evict(now);
++        this.add(now, tickNanos);
++        final double avg = this.windowAvgMs();
++        final double tps = this.windowTps(now);
++        final boolean spike = tickMs >= this.settings.spikeMs();
++        final boolean sustained = now - this.windowStart >= this.settings.sustainedSeconds() * 1000L && avg > this.settings.sustainedMspt();
++        final IncidentEvent.@Nullable Type trigger = now - this.startupMillis < GRACE_MILLIS ? null
++            : spike ? IncidentEvent.Type.SPIKE : sustained ? IncidentEvent.Type.SUSTAINED : null;
++
++        switch (this.state) {
++            case OPEN -> {
++                this.runSum += tickNanos;
++                this.runCount++;
++                final boolean endsFreeze = this.freezeActive;
++                this.freezeActive = false;
++                if (spike || endsFreeze || avg >= CLOSE_MSPT) {
++                    this.recoveringSince = -1L;
++                }
++                // a fast tick never extends the incident, even while the 10 s average is still above the trigger
++                if (spike || endsFreeze || (this.recoveringSince < 0L && tickMs >= CLOSE_MSPT)) {
++                    this.mark(now, tickMs, tps);
++                }
++                if (this.recoveringSince < 0L && avg < CLOSE_MSPT && !spike) {
++                    this.recoveringSince = now;
++                }
++                if (this.recoveringSince >= 0L && now - this.recoveringSince >= CLOSE_AFTER_MILLIS) {
++                    return List.of(this.close(now));
++                }
++                return List.of();
++            }
++            case CLOSED_RECENT -> {
++                if (now - this.closedAtMillis >= REOPEN_WINDOW_MILLIS) {
++                    this.state = State.IDLE;
++                } else if (trigger != null) {
++                    this.state = State.OPEN;
++                    this.recoveringSince = -1L;
++                    this.startSpan(tickNanos);
++                    this.mark(now, tickMs, tps);
++                    return List.of(new IncidentEvent.Resumed(trigger, now));
++                }
++                if (this.state == State.IDLE && trigger != null) {
++                    return this.tryOpen(trigger, now, trigger == IncidentEvent.Type.SPIKE ? now - (long) tickMs : now, tickNanos, tickMs, tps);
++                }
++                return List.of();
++            }
++            default -> {
++                if (trigger == null) {
++                    return List.of();
++                }
++                return this.tryOpen(trigger, now, trigger == IncidentEvent.Type.SPIKE ? now - (long) tickMs : now, tickNanos, tickMs, tps);
++            }
++        }
++    }
++
++    /** From the watchdog thread (under the caller's lock): no tick has finished for {@code sinceLastTickMillis}. */
++    public List<IncidentEvent> onFreeze(final long now, final long sinceLastTickMillis) {
++        if (this.startupMillis < 0L || now - this.startupMillis < GRACE_MILLIS) {
++            return List.of();
++        }
++        final long startedAt = now - sinceLastTickMillis;
++        switch (this.state) {
++            case OPEN -> {
++                this.freezeActive = true;
++                this.recoveringSince = -1L;
++                this.worstMs = Math.max(this.worstMs, sinceLastTickMillis);
++                return List.of();
++            }
++            case CLOSED_RECENT -> {
++                if (startedAt - this.closedAtMillis < REOPEN_WINDOW_MILLIS) {
++                    this.state = State.OPEN;
++                    this.recoveringSince = -1L;
++                    this.startSpan(-1L);
++                    this.freezeActive = true;
++                    this.worstMs = Math.max(this.worstMs, sinceLastTickMillis);
++                    this.lowestTps = 0.0;
++                    return List.of(new IncidentEvent.Resumed(IncidentEvent.Type.FREEZE, startedAt));
++                }
++                this.state = State.IDLE;
++            }
++            default -> {
++            }
++        }
++        final List<IncidentEvent> opened = this.tryOpen(IncidentEvent.Type.FREEZE, now, startedAt, -1L, sinceLastTickMillis, 0.0);
++        if (!opened.isEmpty()) {
++            this.freezeActive = true;
++            this.lastSlowMillis = now;
++        }
++        return opened;
++    }
++
++    /** Shutdown: closes an open incident now, so a restart because of lag still gets its report. */
++    public List<IncidentEvent> closeNow(final long now) {
++        return this.state == State.OPEN ? List.of(this.close(now)) : List.of();
++    }
++
++    /** The server is going down with an error: a one-off incident, outside the grace period and the daily cap. */
++    public List<IncidentEvent> onCrash(final long now) {
++        double worst = 0.0;
++        for (int i = 0; i < this.size; i++) {
++            worst = Math.max(worst, this.nanos[(this.head + i) & (this.nanos.length - 1)] / 1_000_000.0);
++        }
++        return List.of(
++            new IncidentEvent.Opened(IncidentEvent.Type.CRASH, now),
++            new IncidentEvent.Closed(now, now, IncidentEvent.Type.CRASH, this.windowAvgMs(), worst, this.size == 0 ? 0.0 : this.windowTps(now)));
++    }
++
++    private List<IncidentEvent> tryOpen(final IncidentEvent.Type t, final long now, final long openedAt, final long tickNanos,
++                                        final double tickMs, final double tps) {
++        final LocalDate today = LocalDate.ofInstant(Instant.ofEpochMilli(now), this.zone);
++        if (!today.equals(this.day)) {
++            this.day = today;
++            this.openedToday = 0;
++            this.capNotified = false;
++        }
++        if (this.openedToday >= this.settings.maxPerDay()) {
++            if (!this.capNotified) {
++                this.capNotified = true;
++                this.capNoticePending = true;
++            }
++            return List.of();
++        }
++        this.openedToday++;
++        this.state = State.OPEN;
++        this.type = t;
++        this.openedMillis = openedAt;
++        this.doneSum = 0L;
++        this.doneCount = 0L;
++        this.worstMs = 0.0;
++        this.lowestTps = 20.0;
++        this.recoveringSince = -1L;
++        this.startSpan(tickNanos);
++        if (tickNanos >= 0L) {
++            this.mark(now, tickMs, tps);
++        } else {
++            this.worstMs = tickMs;
++            this.lowestTps = tps;
++        }
++        return List.of(new IncidentEvent.Opened(t, openedAt));
++    }
++
++    private void startSpan(final long tickNanos) {
++        this.runSum = Math.max(0L, tickNanos);
++        this.runCount = tickNanos >= 0L ? 1L : 0L;
++        this.spanSum = 0L;
++        this.spanCount = 0L;
++    }
++
++    private void mark(final long now, final double tickMs, final double tps) {
++        this.spanSum = this.runSum;
++        this.spanCount = this.runCount;
++        this.lastSlowMillis = now;
++        this.worstMs = Math.max(this.worstMs, tickMs);
++        this.lowestTps = Math.min(this.lowestTps, tps);
++        this.extended = true;
++    }
++
++    private IncidentEvent close(final long now) {
++        this.state = State.CLOSED_RECENT;
++        this.closedAtMillis = now;
++        this.recoveringSince = -1L;
++        this.doneSum += this.spanSum;
++        this.doneCount += this.spanCount;
++        this.spanSum = 0L;
++        this.spanCount = 0L;
++        final double avg = this.doneCount == 0L ? this.worstMs : this.doneSum / 1_000_000.0 / this.doneCount;
++        return new IncidentEvent.Closed(this.openedMillis, Math.max(this.lastSlowMillis, this.openedMillis), this.type, avg, this.worstMs, this.lowestTps);
++    }
++
++    private double windowTps(final long now) {
++        final long span = Math.max(1000L, Math.min(this.windowMillis, now - this.windowStart));
++        return Math.min(20.0, this.size * 1000.0 / span);
++    }
++
++    private void evict(final long now) {
++        final int mask = this.ends.length - 1;
++        while (this.size > 0 && this.ends[this.head] <= now - this.windowMillis) {
++            this.windowNanos -= this.nanos[this.head];
++            this.head = (this.head + 1) & mask;
++            this.size--;
++        }
++    }
++
++    private void add(final long end, final long tickNanos) {
++        if (this.size == this.ends.length) {
++            if (this.ends.length >= MAX_WINDOW_TICKS) {
++                this.windowNanos -= this.nanos[this.head];
++                this.head = (this.head + 1) & (this.ends.length - 1);
++                this.size--;
++            } else {
++                final long[] newEnds = new long[this.ends.length * 2];
++                final long[] newNanos = new long[this.nanos.length * 2];
++                for (int i = 0; i < this.size; i++) {
++                    newEnds[i] = this.ends[(this.head + i) & (this.ends.length - 1)];
++                    newNanos[i] = this.nanos[(this.head + i) & (this.nanos.length - 1)];
++                }
++                this.ends = newEnds;
++                this.nanos = newNanos;
++                this.head = 0;
++            }
++        }
++        final int idx = (this.head + this.size) & (this.ends.length - 1);
++        this.ends[idx] = end;
++        this.nanos[idx] = tickNanos;
++        this.size++;
++        this.windowNanos += tickNanos;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/IncidentEvent.java b/src/main/java/com/swag617/spaper/data/IncidentEvent.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f90b498efa7fb0f619494ff0f741c5bd965228a7
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IncidentEvent.java
+@@ -0,0 +1,28 @@
++package com.swag617.spaper.data;
++
++/** What {@link IncidentDetector} reports back to its caller. */
++public sealed interface IncidentEvent permits IncidentEvent.Opened, IncidentEvent.Resumed, IncidentEvent.Closed {
++    enum Type {
++        SUSTAINED, SPIKE, FREEZE, CRASH;
++
++        public String label() {
++            return this.name().toLowerCase(java.util.Locale.ROOT);
++        }
++    }
++
++    /** A new incident. {@code atMillis} is when the lag began as far as the trigger can tell. */
++    record Opened(Type type, long atMillis) implements IncidentEvent {
++    }
++
++    /** A trigger within 2 minutes of a close: the same incident goes on, so no new report id. */
++    record Resumed(Type trigger, long atMillis) implements IncidentEvent {
++    }
++
++    /**
++     * The incident is over. {@code closedMillis} is the end of its last slow tick, and the averages
++     * cover only the time up to then, so the 30 s recovery wait does not dilute them.
++     */
++    record Closed(long openedMillis, long closedMillis, Type type, double avgMspt, double worstTickMs, double lowestTps)
++        implements IncidentEvent {
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/IncidentReport.java b/src/main/java/com/swag617/spaper/data/IncidentReport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..87c61e57c88f020a624c7d3b5ff54e0470eedd29
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IncidentReport.java
+@@ -0,0 +1,205 @@
++package com.swag617.spaper.data;
++
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** One incident's report.txt. Sections render in the spec's order; later features append theirs. */
++@DefaultQualifier(NonNull.class)
++public final class IncidentReport {
++    public record PluginLine(String plugin, double incidentMsPerTick, double normalMsPerTick) {
++        double increase() {
++            return this.incidentMsPerTick - this.normalMsPerTick;
++        }
++    }
++
++    public record ErrorLine(String label, String plugin, String exception, long count) {
++    }
++
++    private record Section(String title, List<String> lines) {
++    }
++
++    private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
++    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT);
++
++    private final String id;
++    private final IncidentEvent.Type type;
++    private final String typeDescription;
++    private final long openedMillis;
++    private final long closedMillis;
++    private final double avgMspt;
++    private final double normalMspt;
++    private final double worstTickMs;
++    private final double lowestTps;
++    private final String likelyCause;
++    private final ZoneId zone;
++    private final boolean preliminary;
++    private List<String> plugins = List.of(" Not recorded.");
++    private List<String> health = List.of(" Not recorded.");
++    private List<String> errors = List.of(" Not recorded.");
++    private final List<Section> extra = new ArrayList<>();
++
++    public IncidentReport(final String id, final IncidentEvent.Type type, final String typeDescription, final long openedMillis,
++                          final long closedMillis, final double avgMspt, final double normalMspt, final double worstTickMs,
++                          final double lowestTps, final String likelyCause, final ZoneId zone, final boolean preliminary) {
++        this.id = id;
++        this.type = type;
++        this.typeDescription = typeDescription;
++        this.openedMillis = openedMillis;
++        this.closedMillis = closedMillis;
++        this.avgMspt = avgMspt;
++        this.normalMspt = normalMspt;
++        this.worstTickMs = worstTickMs;
++        this.lowestTps = lowestTps;
++        this.likelyCause = likelyCause;
++        this.zone = zone;
++        this.preliminary = preliminary;
++    }
++
++    public String id() {
++        return this.id;
++    }
++
++    public IncidentEvent.Type type() {
++        return this.type;
++    }
++
++    public String likelyCause() {
++        return this.likelyCause;
++    }
++
++    public IncidentReport plugins(final List<PluginLine> lines) {
++        final List<PluginLine> sorted = new ArrayList<>(lines);
++        sorted.sort(Comparator.comparingDouble(PluginLine::increase).reversed().thenComparing(PluginLine::plugin));
++        final List<String> out = new ArrayList<>();
++        for (final PluginLine line : sorted.subList(0, Math.min(15, sorted.size()))) {
++            out.add(String.format(Locale.ROOT, " %-20s %7.2f ms/tick (usually %.2f)", line.plugin(), line.incidentMsPerTick(), line.normalMsPerTick()));
++        }
++        if (out.isEmpty()) {
++            out.add(" No plugin work recorded during the incident.");
++        }
++        out.add(" " + PluginCostView.FOOTER);
++        this.plugins = out;
++        return this;
++    }
++
++    public IncidentReport pluginsUnavailable(final String why) {
++        this.plugins = List.of(" " + why);
++        return this;
++    }
++
++    public IncidentReport health(final List<MinuteRecord> minutes) {
++        final List<String> out = new ArrayList<>();
++        for (final MinuteRecord r : minutes) {
++            final boolean during = r.t() * 1000L + 60_000L > this.openedMillis && r.t() * 1000L <= this.closedMillis;
++            out.add(row(r, during ? "*" : " ", this.zone));
++        }
++        if (out.isEmpty()) {
++            out.add(" No history recorded for this period.");
++        } else {
++            out.add(" (* = minute inside the incident)");
++        }
++        this.health = out;
++        return this;
++    }
++
++    public IncidentReport healthUnavailable(final String why) {
++        this.health = List.of(" " + why);
++        return this;
++    }
++
++    public IncidentReport errors(final List<ErrorLine> lines) {
++        final List<String> out = new ArrayList<>();
++        for (final ErrorLine e : lines) {
++            out.add(String.format(Locale.ROOT, " %s %s %s x %,d", e.label(), e.plugin(), e.exception(), e.count()));
++        }
++        if (out.isEmpty()) {
++            out.add(" No errors during this incident.");
++        } else {
++            out.add(" Details: /spaper errors");
++        }
++        this.errors = out;
++        return this;
++    }
++
++    public IncidentReport errorsUnavailable(final String why) {
++        this.errors = List.of(" " + why);
++        return this;
++    }
++
++    public void addSection(final String title, final List<String> lines) {
++        this.extra.add(new Section(title, List.copyOf(lines)));
++    }
++
++    public List<String> render() {
++        final List<String> out = new ArrayList<>();
++        out.add("SPaper incident report " + this.id + (this.preliminary
++            ? " (preliminary: written while the server was frozen; rewritten when it recovers)" : ""));
++        out.add("");
++        out.add("== Summary ==");
++        out.add("Type: " + this.typeDescription);
++        out.add("Started: " + STAMP.format(Instant.ofEpochMilli(this.openedMillis).atZone(this.zone)));
++        if (this.preliminary) {
++            out.add("Ended: not yet (still frozen when this was written)");
++            out.add("Duration: " + duration(this.closedMillis - this.openedMillis) + " so far");
++        } else {
++            out.add("Ended: " + STAMP.format(Instant.ofEpochMilli(this.closedMillis).atZone(this.zone)));
++            out.add("Duration: " + duration(this.closedMillis - this.openedMillis));
++        }
++        final String usual = this.normalMspt > 0.0 ? String.format(Locale.ROOT, " (usually %.1f)", this.normalMspt) : "";
++        out.add(Double.isNaN(this.avgMspt)
++            ? String.format(Locale.ROOT, "MSPT: not measured yet, current tick has run %,.0f ms", this.worstTickMs)
++            : String.format(Locale.ROOT, "MSPT: average %.1f%s, worst tick %,.0f ms", this.avgMspt, usual, this.worstTickMs));
++        out.add(String.format(Locale.ROOT, "Lowest TPS: %.1f", this.lowestTps));
++        out.add(this.likelyCause);
++        section(out, "Plugins (ms per tick during the incident, largest increase first)", this.plugins);
++        section(out, "Health (15 minutes before and during)", this.health);
++        section(out, "Errors (during the incident)", this.errors);
++        for (final Section s : this.extra) {
++            section(out, s.title(), s.lines());
++        }
++        return out;
++    }
++
++    public List<String> renderAfterwards(final List<MinuteRecord> after) {
++        final List<String> out = new ArrayList<>();
++        out.add("== Afterwards (15 minutes after) ==");
++        for (final MinuteRecord r : after) {
++            out.add(row(r, " ", this.zone));
++        }
++        if (after.isEmpty()) {
++            out.add(" No history recorded after the incident.");
++        }
++        return out;
++    }
++
++    private static void section(final List<String> out, final String title, final List<String> lines) {
++        out.add("");
++        out.add("== " + title + " ==");
++        out.addAll(lines);
++    }
++
++    static String row(final MinuteRecord r, final String marker, final ZoneId zone) {
++        return String.format(Locale.ROOT, " %s%s MSPT %6.1f (p95 %6.1f, worst %,7.0f)  TPS %4.1f  players %3d  memory %.1f/%.1f GB  GC %,d ms%s",
++            CLOCK.format(Instant.ofEpochSecond(r.t()).atZone(zone)), marker, r.msptAvg(), r.msptP95(), r.worstTickMs(), r.tps(),
++            r.players(), r.memUsedMb() / 1024.0, r.memMaxMb() / 1024.0, r.gcMs(), r.paused() ? "  (paused)" : "");
++    }
++
++    /** "45s", "2m 10s", "1h 2m". */
++    public static String duration(final long millis) {
++        final long s = Math.max(0L, millis) / 1000L;
++        if (s < 60L) {
++            return s + "s";
++        }
++        if (s < 3600L) {
++            return (s / 60L) + "m " + (s % 60L) + "s";
++        }
++        return (s / 3600L) + "h " + ((s % 3600L) / 60L) + "m";
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/IncidentStore.java b/src/main/java/com/swag617/spaper/data/IncidentStore.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a76bf07f3ccea4c4cf9ff97430f919639170284
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/IncidentStore.java
+@@ -0,0 +1,213 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
++import java.time.format.DateTimeParseException;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Optional;
++import java.util.Set;
++import java.util.regex.Pattern;
++import java.util.stream.Stream;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** spaper-data/incidents/&lt;id&gt;/report.txt, where the id is the incident's local start time. */
++@DefaultQualifier(NonNull.class)
++public final class IncidentStore {
++    public record Summary(String id, String type, String duration, String likelyCause, boolean hasRecording) {
++    }
++
++    static final Pattern ID = Pattern.compile("\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}");
++    private static final DateTimeFormatter ID_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss", Locale.ROOT);
++    private static final Set<String> SUMMARY_KEYS = Set.of("Type: ", "Started: ", "Ended: ", "Duration: ", "MSPT: ", "Lowest TPS: ");
++
++    private final Path dir;
++    private final ZoneId zone;
++
++    public IncidentStore(final Path dir, final ZoneId zone) {
++        this.dir = dir;
++        this.zone = zone;
++    }
++
++    public Path dir() {
++        return this.dir;
++    }
++
++    public String idFor(final long startMillis) {
++        return ID_FORMAT.format(Instant.ofEpochMilli(startMillis).atZone(this.zone));
++    }
++
++    public Path folder(final String id) {
++        return this.dir.resolve(id);
++    }
++
++    /** Writes (or rewrites) the report; written to a temporary file first so a crash never leaves half a report. */
++    public synchronized Path write(final IncidentReport report) {
++        final Path folder = this.folder(report.id());
++        final Path file = folder.resolve("report.txt");
++        try {
++            Files.createDirectories(folder);
++            final Path tmp = folder.resolve("report.txt.tmp");
++            Files.write(tmp, report.render(), StandardCharsets.UTF_8);
++            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
++        } catch (final IOException e) {
++            throw new UncheckedIOException(e);
++        }
++        return file;
++    }
++
++    public synchronized void appendAfterwards(final String id, final List<String> lines) {
++        final Path file = this.folder(id).resolve("report.txt");
++        if (!ID.matcher(id).matches() || !Files.exists(file)) {
++            return;
++        }
++        final List<String> withGap = new ArrayList<>(lines.size() + 1);
++        withGap.add("");
++        withGap.addAll(lines);
++        try {
++            Files.write(file, withGap, StandardCharsets.UTF_8, StandardOpenOption.APPEND);
++        } catch (final IOException e) {
++            throw new UncheckedIOException(e);
++        }
++    }
++
++    /** Folder names of incidents, newest first; reads no files. */
++    public List<String> ids(final int n) {
++        if (!Files.isDirectory(this.dir)) {
++            return List.of();
++        }
++        try (Stream<Path> children = Files.list(this.dir)) {
++            return children.map(p -> p.getFileName().toString())
++                .filter(name -> ID.matcher(name).matches())
++                .sorted(Comparator.reverseOrder())
++                .limit(n)
++                .toList();
++        } catch (final IOException e) {
++            return List.of();
++        }
++    }
++
++    public List<Summary> list(final int n) {
++        final List<Summary> out = new ArrayList<>();
++        for (final String id : this.ids(n)) {
++            final List<String> lines = this.readLines(id);
++            String type = "?";
++            String duration = "?";
++            String cause = "";
++            boolean inSummary = false;
++            for (final String line : lines) {
++                if (line.startsWith("== ")) {
++                    if (inSummary) {
++                        break;
++                    }
++                    inSummary = line.equals("== Summary ==");
++                    continue;
++                }
++                if (!inSummary || line.isBlank()) {
++                    continue;
++                }
++                if (line.startsWith("Type: ")) {
++                    final String value = line.substring(6);
++                    type = value.contains(" ") ? value.substring(0, value.indexOf(' ')) : value;
++                } else if (line.startsWith("Duration: ")) {
++                    duration = line.substring(10);
++                } else if (SUMMARY_KEYS.stream().noneMatch(line::startsWith)) {
++                    cause = line;
++                }
++            }
++            out.add(new Summary(id, type, duration, cause, Files.exists(this.folder(id).resolve("recording.jfr"))));
++        }
++        return out;
++    }
++
++    /** The report's header, Summary and Plugins sections, for {@code /spaper incidents <id>}. */
++    public Optional<List<String>> readSummary(final String id) {
++        if (!ID.matcher(id).matches()) {
++            return Optional.empty();
++        }
++        final List<String> lines = this.readLines(id);
++        if (lines.isEmpty()) {
++            return Optional.empty();
++        }
++        final List<String> out = new ArrayList<>();
++        for (final String line : lines) {
++            if (line.startsWith("== Health")) {
++                break;
++            }
++            out.add(line);
++        }
++        while (!out.isEmpty() && out.get(out.size() - 1).isBlank()) {
++            out.remove(out.size() - 1);
++        }
++        return Optional.of(out);
++    }
++
++    /** Incidents whose start falls in [fromEpochSec, toEpochSec). */
++    public int countBetween(final long fromEpochSec, final long toEpochSec) {
++        int count = 0;
++        for (final String id : this.ids(Integer.MAX_VALUE)) {
++            final @Nullable Long start = this.startOf(id);
++            if (start != null && start >= fromEpochSec && start < toEpochSec) {
++                count++;
++            }
++        }
++        return count;
++    }
++
++    /** Deletes incident folders dated before {@code today - retentionDays}. */
++    public synchronized void maintain(final LocalDate today, final int retentionDays) {
++        final LocalDate cutoff = today.minusDays(retentionDays);
++        for (final String id : this.ids(Integer.MAX_VALUE)) {
++            final LocalDate date;
++            try {
++                date = LocalDate.parse(id.substring(0, 10));
++            } catch (final DateTimeParseException e) {
++                continue;
++            }
++            if (date.isBefore(cutoff)) {
++                deleteRecursively(this.folder(id));
++            }
++        }
++    }
++
++    private @Nullable Long startOf(final String id) {
++        try {
++            return LocalDateTime.parse(id, ID_FORMAT).atZone(this.zone).toEpochSecond();
++        } catch (final DateTimeParseException e) {
++            return null;
++        }
++    }
++
++    private List<String> readLines(final String id) {
++        final Path file = this.folder(id).resolve("report.txt");
++        try {
++            return Files.exists(file) ? Files.readAllLines(file, StandardCharsets.UTF_8) : List.of();
++        } catch (final IOException e) {
++            return List.of();
++        }
++    }
++
++    static void deleteRecursively(final Path root) {
++        try (Stream<Path> walk = Files.walk(root)) {
++            for (final Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
++                Files.deleteIfExists(p);
++            }
++        } catch (final IOException ignored) {
++            // retried at the next daily maintenance
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/LikelyCause.java b/src/main/java/com/swag617/spaper/data/LikelyCause.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c09c188343b302b45c89ab203d8da8dd667bf00
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/LikelyCause.java
+@@ -0,0 +1,73 @@
++package com.swag617.spaper.data;
++
++import java.util.Comparator;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * The likely-cause line of an incident report. Rules are checked in order and the first match
++ * wins; "extra" is the incident's MSPT minus the normal MSPT.
++ */
++@DefaultQualifier(NonNull.class)
++public final class LikelyCause {
++    public static final String NONE = "No single cause stood out. See the profile summary below.";
++    static final double PLUGIN_FLOOR_MS = 5.0;
++
++    /** Main-thread I/O by one plugin; {@code what} is "a network call" or "a file". */
++    public record IoBlock(double msPerTick, String what) {
++    }
++
++    public record Place(String label, double msPerTick) {
++    }
++
++    public record Inputs(double incidentMspt, double normalMspt, long wallMillis, long gcMillis,
++                         Map<String, Double> pluginIncreaseMsPerTick, Map<String, IoBlock> io, List<Place> places) {
++    }
++
++    /** {@code plugin} is set when the sentence blames a plugin by its tick cost (rule 3). */
++    public record Decision(String sentence, @Nullable String plugin) {
++    }
++
++    private LikelyCause() {
++    }
++
++    public static String decide(final Inputs in) {
++        return decision(in).sentence();
++    }
++
++    public static Decision decision(final Inputs in) {
++        final double extra = in.incidentMspt() - in.normalMspt();
++        if (extra > 0.0) {
++            final Optional<Map.Entry<String, IoBlock>> io = in.io().entrySet().stream()
++                .max(Comparator.<Map.Entry<String, IoBlock>>comparingDouble(e -> e.getValue().msPerTick()).thenComparing(Map.Entry::getKey, Comparator.reverseOrder()));
++            if (io.isPresent() && io.get().getValue().msPerTick() >= extra / 2.0) {
++                return new Decision("Likely cause: " + io.get().getKey() + " waiting on " + io.get().getValue().what() + " on the main thread.", null);
++            }
++        }
++        if (in.wallMillis() > 0L && in.gcMillis() >= 0.3 * in.wallMillis()) {
++            return new Decision("Likely cause: Java garbage collection (memory pressure).", null);
++        }
++        if (extra > 0.0) {
++            final Optional<Map.Entry<String, Double>> top = in.pluginIncreaseMsPerTick().entrySet().stream()
++                .max(Map.Entry.<String, Double>comparingByValue().thenComparing(Map.Entry::getKey, Comparator.reverseOrder()));
++            if (top.isPresent() && top.get().getValue() >= PLUGIN_FLOOR_MS) {
++                final double inc = top.get().getValue();
++                if (inc >= extra / 2.0) {
++                    return new Decision("Likely cause: " + top.get().getKey(), top.get().getKey());
++                }
++                if (inc >= extra / 4.0) {
++                    return new Decision("Possibly " + top.get().getKey(), top.get().getKey());
++                }
++            }
++            final Optional<Place> place = in.places().stream().max(Comparator.comparingDouble(Place::msPerTick));
++            if (place.isPresent() && place.get().msPerTick() >= extra / 2.0) {
++                return new Decision("Likely cause: " + place.get().label(), null);
++            }
++        }
++        return new Decision(NONE, null);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/PluginCostTracker.java b/src/main/java/com/swag617/spaper/data/PluginCostTracker.java
+index 9e434416cfcfcf650dc5b64f4561c8a576f92339..dbaba5fb118619e02500083e02516f4fa1546c75 100644
+--- a/src/main/java/com/swag617/spaper/data/PluginCostTracker.java
++++ b/src/main/java/com/swag617/spaper/data/PluginCostTracker.java
+@@ -61,12 +61,32 @@ public final class PluginCostTracker {
+     public record Line(String plugin, double msPerTick, CostKind busiest) {
+     }
+ 
++    /** Cumulative self nanos per plugin and the tick count at one moment; diff two to cover a window. */
++    public record Snapshot(Map<String, Long> nanos, long ticks) {
++        public static final Snapshot EMPTY = new Snapshot(Map.of(), 0L);
++
++        /** Per-plugin {@code to - from}, positive entries only. */
++        public static Map<String, Long> minus(final Snapshot to, final Snapshot from) {
++            final Map<String, Long> out = new HashMap<>();
++            for (final Map.Entry<String, Long> e : to.nanos().entrySet()) {
++                final long d = e.getValue() - from.nanos().getOrDefault(e.getKey(), 0L);
++                if (d > 0L) {
++                    out.put(e.getKey(), d);
++                }
++            }
++            return out;
++        }
++    }
++
+     private static final class Acc {
+         final long[] minuteNanos = new long[CostKind.values().length];
+         long totalNanos;
++        long seq = -1L;
++        long totalAtSeqStart;
++        long markNanos;
+     }
+ 
+-    private record Snapshot(int ticks, Map<String, long[]> nanosByKind) {
++    private record MinuteSlice(int ticks, Map<String, long[]> nanosByKind) {
+     }
+ 
+     private final Thread mainThread;
+@@ -75,9 +95,11 @@ public final class PluginCostTracker {
+     private final long[] childNanos = new long[MAX_DEPTH];
+     private int depth;
+     private final Map<String, Acc> accs = new HashMap<>();
+-    private final Deque<Snapshot> ring = new ArrayDeque<>();
++    private final Deque<MinuteSlice> ring = new ArrayDeque<>();
+     private int minuteTicks;
+     private long cumulativeTicks;
++    private long tickSeq;
++    private long markTicks;
+ 
+     public PluginCostTracker(final Thread mainThread, final LongSupplier nanoTime) {
+         this.mainThread = mainThread;
+@@ -113,6 +135,10 @@ public final class PluginCostTracker {
+             acc = new Acc();
+             this.accs.put(plugin, acc);
+         }
++        if (acc.seq != this.tickSeq) {
++            acc.totalAtSeqStart = acc.totalNanos;
++            acc.seq = this.tickSeq;
++        }
+         acc.minuteNanos[kind.ordinal()] += self;
+         acc.totalNanos += self;
+     }
+@@ -120,6 +146,36 @@ public final class PluginCostTracker {
+     public void onTick() {
+         this.minuteTicks++;
+         this.cumulativeTicks++;
++        this.tickSeq++;
++    }
++
++    /** Totals as they were when the current tick began (call before {@link #onTick()} of that tick). */
++    public Snapshot atTickStart() {
++        final Map<String, Long> out = new HashMap<>();
++        for (final Map.Entry<String, Acc> e : this.accs.entrySet()) {
++            final Acc acc = e.getValue();
++            out.put(e.getKey(), acc.seq == this.tickSeq ? acc.totalAtSeqStart : acc.totalNanos);
++        }
++        return new Snapshot(out, this.cumulativeTicks);
++    }
++
++    /** Remembers the current totals (after {@link #onTick()}); used at each slow tick of an incident. */
++    public void mark() {
++        for (final Acc acc : this.accs.values()) {
++            acc.markNanos = acc.totalNanos;
++        }
++        this.markTicks = this.cumulativeTicks;
++    }
++
++    /** The totals at the last {@link #mark()}; plugins first seen after it are left out. */
++    public Snapshot marked() {
++        final Map<String, Long> out = new HashMap<>();
++        for (final Map.Entry<String, Acc> e : this.accs.entrySet()) {
++            if (e.getValue().markNanos > 0L) {
++                out.put(e.getKey(), e.getValue().markNanos);
++            }
++        }
++        return new Snapshot(out, this.markTicks);
+     }
+ 
+     /** Forgets everything measured so far (startup work is not tick cost). Leaves the call stack alone. */
+@@ -128,6 +184,7 @@ public final class PluginCostTracker {
+         this.ring.clear();
+         this.minuteTicks = 0;
+         this.cumulativeTicks = 0L;
++        this.markTicks = 0L;
+     }
+ 
+     /** Ends the current minute: returns each plugin's ms/tick for it and keeps it for {@link #top}. */
+@@ -147,7 +204,7 @@ public final class PluginCostTracker {
+                 java.util.Arrays.fill(nanos, 0L);
+             }
+         }
+-        this.ring.addLast(new Snapshot(ticks, snapshot));
++        this.ring.addLast(new MinuteSlice(ticks, snapshot));
+         while (this.ring.size() > RING_MINUTES) {
+             this.ring.removeFirst();
+         }
+@@ -170,11 +227,11 @@ public final class PluginCostTracker {
+ 
+     /** The most expensive plugins over the last {@code w} full minutes, tick-weighted. */
+     public List<Line> top(final Window w, final int n) {
+-        final List<Snapshot> all = new ArrayList<>(this.ring);
+-        final List<Snapshot> window = all.subList(Math.max(0, all.size() - w.minutes), all.size());
++        final List<MinuteSlice> all = new ArrayList<>(this.ring);
++        final List<MinuteSlice> window = all.subList(Math.max(0, all.size() - w.minutes), all.size());
+         int ticks = 0;
+         final Map<String, long[]> sums = new HashMap<>();
+-        for (final Snapshot s : window) {
++        for (final MinuteSlice s : window) {
+             ticks += s.ticks();
+             for (final Map.Entry<String, long[]> e : s.nanosByKind().entrySet()) {
+                 final long[] into = sums.computeIfAbsent(e.getKey(), k -> new long[CostKind.values().length]);
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+index d808d9d49d311a419573c2dae6d3877fc8f0ec07..aa66818484e311d9d77c053606cc358a9b7751e1 100644
+--- a/src/test/java/com/swag617/spaper/data/FakeDataHost.java
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -12,6 +12,8 @@ final class FakeDataHost implements DataHost {
+     boolean history = true;
+     int retention = 14;
+     boolean pluginCost = true;
++    boolean incidents = true;
++    IncidentDetector.Settings incidentSettings = new IncidentDetector.Settings(50, 10, 1000, 10, 20);
+     final List<String> logged = new ArrayList<>();
+ 
+     FakeDataHost(final Path folder) {
+@@ -25,4 +27,7 @@ final class FakeDataHost implements DataHost {
+     @Override public boolean historyEnabled() { return this.history; }
+     @Override public int retentionDays() { return this.retention; }
+     @Override public boolean pluginCostEnabled() { return this.pluginCost; }
++    @Override public boolean incidentsEnabled() { return this.incidents; }
++    @Override public IncidentDetector.Settings incidentSettings() { return this.incidentSettings; }
++    @Override public List<com.swag617.spaper.diagnostics.PluginRef> plugins() { return List.of(); }
+ }
+diff --git a/src/test/java/com/swag617/spaper/data/FreezeWatchdogTest.java b/src/test/java/com/swag617/spaper/data/FreezeWatchdogTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dacff050124d3e2501be323f706b2b490851c645
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/FreezeWatchdogTest.java
+@@ -0,0 +1,33 @@
++package com.swag617.spaper.data;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicLong;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class FreezeWatchdogTest {
++    @Test
++    void firesOncePerFreeze() {
++        final AtomicLong lastTick = new AtomicLong(0L);
++        final AtomicLong now = new AtomicLong(100_000L);
++        final List<Long> fired = new ArrayList<>();
++        final FreezeWatchdog dog = new FreezeWatchdog(lastTick::get, now::get, 10, fired::add);
++        dog.check();
++        assertEquals(0, fired.size(), "no tick yet: nothing to measure");
++        lastTick.set(100_000L);
++        now.set(109_000L);
++        dog.check();
++        assertEquals(0, fired.size());
++        now.set(110_500L);
++        dog.check();
++        now.set(115_000L);
++        dog.check();
++        assertEquals(List.of(10_500L), fired);
++        lastTick.set(116_000L);
++        now.set(127_000L);
++        dog.check();
++        assertEquals(List.of(10_500L, 11_000L), fired);
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/IncidentDetectorTest.java b/src/test/java/com/swag617/spaper/data/IncidentDetectorTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fdfbc1132edc4caf272c3ec6f296528a5ba2117
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/IncidentDetectorTest.java
+@@ -0,0 +1,196 @@
++package com.swag617.spaper.data;
++
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class IncidentDetectorTest {
++    private static final ZoneId ZONE = ZoneId.of("UTC");
++    private static final long MS = 1_000_000L;
++    private static final long T0 = LocalDateTime.parse("2026-12-30T10:00:00").atZone(ZONE).toInstant().toEpochMilli();
++    private IncidentDetector detector;
++    private long now;
++    private final List<IncidentEvent> events = new ArrayList<>();
++
++    @BeforeEach
++    void setUp() {
++        this.detector = new IncidentDetector(new IncidentDetector.Settings(50, 10, 1000, 10, 20), ZONE);
++        this.now = T0;
++        this.detector.startupComplete(T0);
++    }
++
++    /** Feeds ticks of {@code ms} each, back to back, until {@code untilOffsetMs} after T0. */
++    private void ticks(final long ms, final long untilOffsetMs, final boolean normal) {
++        while (this.now < T0 + untilOffsetMs) {
++            this.now += Math.max(ms, 50);
++            this.events.addAll(this.detector.onTick(this.now, ms * MS, normal));
++        }
++    }
++
++    private List<IncidentEvent> opened() {
++        return this.events.stream().filter(e -> e instanceof IncidentEvent.Opened).toList();
++    }
++
++    private List<IncidentEvent> closed() {
++        return this.events.stream().filter(e -> e instanceof IncidentEvent.Closed).toList();
++    }
++
++    @Test
++    void graceIgnoresFirstMinute() {
++        ticks(80, 59_000, true);
++        assertTrue(opened().isEmpty());
++    }
++
++    @Test
++    void noDetectionBeforeStartupComplete() {
++        final IncidentDetector fresh = new IncidentDetector(new IncidentDetector.Settings(50, 10, 1000, 10, 20), ZONE);
++        assertTrue(fresh.onTick(T0 + 120_000, 5000 * MS, true).isEmpty());
++    }
++
++    @Test
++    void sustainedOpensAfterTenSeconds() {
++        this.now = T0 + 60_000;
++        ticks(80, 69_900, true);
++        assertTrue(opened().isEmpty(), "opened before 10 s of slow ticks");
++        ticks(80, 70_200, true);
++        assertEquals(1, opened().size());
++        final IncidentEvent.Opened o = (IncidentEvent.Opened) opened().get(0);
++        assertEquals(IncidentEvent.Type.SUSTAINED, o.type());
++        assertTrue(o.atMillis() >= T0 + 70_000);
++        assertTrue(this.detector.open());
++    }
++
++    @Test
++    void closesAfterThirtySecondsBelow45() {
++        this.now = T0 + 60_000;
++        ticks(80, 90_000, true);
++        assertEquals(1, opened().size());
++        ticks(20, 115_000, true);
++        assertTrue(closed().isEmpty(), "closed too early");
++        ticks(20, 140_000, true);
++        assertEquals(1, closed().size());
++        final IncidentEvent.Closed c = (IncidentEvent.Closed) closed().get(0);
++        assertEquals(IncidentEvent.Type.SUSTAINED, c.type());
++        assertEquals(80.0, c.avgMspt(), 5.0);
++        assertEquals(80.0, c.worstTickMs(), 1e-9);
++        assertTrue(c.closedMillis() < T0 + 110_000, "active window ends when recovery starts, not 30 s later");
++        assertFalse(this.detector.open());
++    }
++
++    @Test
++    void spikeOpensImmediately() {
++        this.now = T0 + 61_000;
++        this.events.addAll(this.detector.onTick(this.now += 1500, 1500 * MS, true));
++        assertEquals(IncidentEvent.Type.SPIKE, ((IncidentEvent.Opened) opened().get(0)).type());
++        ticks(1, 100_000, true);
++        final IncidentEvent.Closed c = (IncidentEvent.Closed) closed().get(0);
++        assertEquals(1500.0, c.worstTickMs(), 1e-9);
++        assertTrue(c.avgMspt() > 700.0, "spike average must not be diluted by the recovery tail: " + c.avgMspt());
++    }
++
++    @Test
++    void reopenWithinTwoMinutes() {
++        this.now = T0 + 61_000;
++        this.events.addAll(this.detector.onTick(this.now += 1500, 1500 * MS, true));
++        ticks(1, 100_000, true);
++        final long firstOpen = ((IncidentEvent.Opened) opened().get(0)).atMillis();
++        assertEquals(1, closed().size());
++        final long closedAt = this.now;
++        this.now = closedAt + 90_000;
++        this.events.addAll(this.detector.onTick(this.now, 1500 * MS, true));
++        assertEquals(1, opened().size(), "a trigger within 2 minutes continues the same incident");
++        ticks(1, this.now - T0 + 40_000, true);
++        assertEquals(2, closed().size());
++        assertEquals(firstOpen, ((IncidentEvent.Closed) closed().get(1)).openedMillis());
++        this.now += 180_000;
++        this.events.addAll(this.detector.onTick(this.now, 1500 * MS, true));
++        assertEquals(2, opened().size());
++    }
++
++    @Test
++    void abnormalTickingSuppresses() {
++        this.now = T0 + 60_000;
++        ticks(80, 100_000, false);
++        assertTrue(opened().isEmpty());
++        this.events.addAll(this.detector.onTick(this.now += 2000, 2000 * MS, false));
++        assertTrue(opened().isEmpty());
++    }
++
++    @Test
++    void dailyCap() {
++        this.detector = new IncidentDetector(new IncidentDetector.Settings(50, 10, 1000, 10, 2), ZONE);
++        this.detector.startupComplete(T0);
++        this.now = T0 + 60_000;
++        for (int i = 0; i < 3; i++) {
++            this.events.addAll(this.detector.onTick(this.now += 1500, 1500 * MS, true));
++            ticks(1, this.now - T0 + 40_000, true);
++            this.now += 300_000;
++        }
++        assertEquals(2, opened().size());
++        assertTrue(this.detector.takeCapNotice());
++        assertFalse(this.detector.takeCapNotice());
++        this.now = LocalDateTime.parse("2026-12-31T00:00:05").atZone(ZONE).toInstant().toEpochMilli();
++        this.events.addAll(this.detector.onTick(this.now, 1500 * MS, true));
++        assertEquals(3, opened().size());
++    }
++
++    @Test
++    void freezeOpensOnce() {
++        this.now = T0 + 70_000;
++        this.events.addAll(this.detector.onFreeze(this.now, 10_000));
++        assertEquals(1, opened().size());
++        final IncidentEvent.Opened o = (IncidentEvent.Opened) opened().get(0);
++        assertEquals(IncidentEvent.Type.FREEZE, o.type());
++        assertEquals(T0 + 60_000, o.atMillis());
++        this.events.addAll(this.detector.onFreeze(this.now + 1000, 11_000));
++        assertEquals(1, opened().size());
++        this.now += 2000;
++        this.events.addAll(this.detector.onTick(this.now, 12_000 * MS, true));
++        ticks(1, 120_000, true);
++        final IncidentEvent.Closed c = (IncidentEvent.Closed) closed().get(0);
++        assertEquals(IncidentEvent.Type.FREEZE, c.type());
++        assertEquals(12_000.0, c.worstTickMs(), 1e-9);
++    }
++
++    @Test
++    void closeNowReportsOpenIncident() {
++        this.now = T0 + 60_000;
++        ticks(80, 75_000, true);
++        assertTrue(this.detector.open());
++        final List<IncidentEvent> out = this.detector.closeNow(this.now);
++        assertEquals(1, out.size());
++        final IncidentEvent.Closed c = (IncidentEvent.Closed) out.get(0);
++        assertEquals(IncidentEvent.Type.SUSTAINED, c.type());
++        assertEquals(80.0, c.avgMspt(), 1e-9);
++        assertFalse(this.detector.open());
++        assertTrue(this.detector.closeNow(this.now + 1000).isEmpty());
++    }
++
++    @Test
++    void windowFollowsSustainedSeconds() {
++        this.detector = new IncidentDetector(new IncidentDetector.Settings(50, 5, 1000, 10, 20), ZONE);
++        this.detector.startupComplete(T0);
++        this.now = T0 + 60_000;
++        ticks(80, 64_900, true);
++        assertTrue(opened().isEmpty());
++        ticks(80, 65_200, true);
++        assertEquals(1, opened().size());
++    }
++
++    @Test
++    void crashOpensAndClosesImmediately() {
++        this.now = T0 + 5_000;
++        final List<IncidentEvent> crash = this.detector.onCrash(this.now);
++        assertInstanceOf(IncidentEvent.Opened.class, crash.get(0));
++        assertEquals(IncidentEvent.Type.CRASH, ((IncidentEvent.Opened) crash.get(0)).type());
++        assertInstanceOf(IncidentEvent.Closed.class, crash.get(crash.size() - 1));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/IncidentReportTest.java b/src/test/java/com/swag617/spaper/data/IncidentReportTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f6b39e262d6e8b9b7bdf403367bd72e350a1e00
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/IncidentReportTest.java
+@@ -0,0 +1,97 @@
++package com.swag617.spaper.data;
++
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class IncidentReportTest {
++    private static final ZoneId ZONE = ZoneId.of("UTC");
++    private static final long OPEN = LocalDateTime.parse("2026-12-30T03:14:07").atZone(ZONE).toInstant().toEpochMilli();
++
++    static IncidentReport sample(final boolean preliminary) {
++        return new IncidentReport("2026-12-30_03-14-07", IncidentEvent.Type.SUSTAINED, "sustained (average MSPT above 50 for 10 s)",
++            OPEN, OPEN + 130_000, 84.2, 18.0, 400.0, 11.8, "Likely cause: ItemsAdder", ZONE, preliminary);
++    }
++
++    static List<MinuteRecord> minutes(final int n) {
++        final List<MinuteRecord> out = new ArrayList<>();
++        for (int i = 0; i < n; i++) {
++            out.add(new MinuteRecord(OPEN / 1000 - 900 + i * 60L, 20.0, 18.0, 20.0, 40.0, 4000, 8192, 10, 12, 900, 3400, 0, false, Map.of()));
++        }
++        return out;
++    }
++
++    private static int indexOf(final List<String> lines, final String prefix) {
++        for (int i = 0; i < lines.size(); i++) {
++            if (lines.get(i).startsWith(prefix)) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    @Test
++    void renderSections() {
++        final IncidentReport report = sample(false)
++            .plugins(List.of(new IncidentReport.PluginLine("Small", 2.0, 1.5), new IncidentReport.PluginLine("ItemsAdder", 12.4, 1.1)))
++            .health(minutes(17))
++            .errors(List.of(new IncidentReport.ErrorLine("#E3", "SwagCore", "IllegalAccessException", 1204)));
++        final List<String> lines = report.render();
++        final int summary = indexOf(lines, "== Summary");
++        final int plugins = indexOf(lines, "== Plugins");
++        final int health = indexOf(lines, "== Health (15 minutes before and during)");
++        final int errors = indexOf(lines, "== Errors");
++        assertTrue(summary >= 0 && summary < plugins && plugins < health && health < errors, String.join("\n", lines));
++        assertTrue(lines.contains("Likely cause: ItemsAdder"), String.join("\n", lines));
++        assertTrue(lines.contains("Type: sustained (average MSPT above 50 for 10 s)"));
++        assertTrue(lines.contains("Duration: 2m 10s"));
++        assertTrue(lines.get(plugins + 1).contains("ItemsAdder") && lines.get(plugins + 1).contains("(usually 1.10)"), lines.get(plugins + 1));
++        assertTrue(lines.get(plugins + 2).contains("Small"));
++        assertTrue(lines.get(errors + 1).contains("#E3 SwagCore IllegalAccessException x 1,204"), lines.get(errors + 1));
++        assertEquals("Likely cause: ItemsAdder", report.likelyCause());
++    }
++
++    @Test
++    void freezeReportUsesCompletedMinutesOnly() {
++        final List<String> lines = sample(true)
++            .pluginsUnavailable("Not available until the server recovers.")
++            .health(minutes(15))
++            .errorsUnavailable("Not available until the server recovers.")
++            .render();
++        assertTrue(lines.get(0).contains("preliminary"), lines.get(0));
++        final int plugins = indexOf(lines, "== Plugins");
++        assertEquals(" Not available until the server recovers.", lines.get(plugins + 1));
++        assertTrue(indexOf(lines, "== Health") > plugins);
++    }
++
++    @Test
++    void extraSectionsAppendInOrder() {
++        final IncidentReport report = sample(false).pluginsUnavailable("off").healthUnavailable("off").errors(List.of());
++        report.addSection("Profile summary", List.of("x"));
++        report.addSection("Main-thread I/O", List.of("y"));
++        final List<String> lines = report.render();
++        assertTrue(indexOf(lines, "== Profile summary") < indexOf(lines, "== Main-thread I/O"));
++        assertTrue(lines.contains(" No errors during this incident."), String.join("\n", lines));
++    }
++
++    @Test
++    void afterwards() {
++        final List<String> lines = sample(false).renderAfterwards(minutes(3));
++        assertEquals("== Afterwards (15 minutes after) ==", lines.get(0));
++        assertEquals(4, lines.size());
++    }
++
++    @Test
++    void durations() {
++        assertEquals("45s", IncidentReport.duration(45_000));
++        assertEquals("2m 10s", IncidentReport.duration(130_000));
++        assertEquals("1h 2m", IncidentReport.duration(3_720_000));
++        assertEquals("0s", IncidentReport.duration(200));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java b/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..11f74c9f5a1e4435041cbce76fd1622efe2247a7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java
+@@ -0,0 +1,57 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.ZoneId;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class IncidentStoreTest {
++    private static final ZoneId ZONE = ZoneId.of("UTC");
++
++    @Test
++    void idFor() {
++        final long t = LocalDateTime.parse("2026-12-30T03:14:07").atZone(ZONE).toInstant().toEpochMilli();
++        assertEquals("2026-12-30_03-14-07", new IncidentStore(Path.of("x"), ZONE).idFor(t));
++    }
++
++    @Test
++    void writeListAndAfterwards(@TempDir final Path dir) throws IOException {
++        final IncidentStore store = new IncidentStore(dir, ZONE);
++        final IncidentReport report = IncidentReportTest.sample(false).pluginsUnavailable("off").healthUnavailable("off").errors(List.of());
++        final Path file = store.write(report);
++        assertTrue(Files.exists(file));
++        final List<IncidentStore.Summary> list = store.list(10);
++        assertEquals(1, list.size());
++        assertEquals("2026-12-30_03-14-07", list.get(0).id());
++        assertEquals("sustained", list.get(0).type());
++        assertEquals("2m 10s", list.get(0).duration());
++        assertEquals("Likely cause: ItemsAdder", list.get(0).likelyCause());
++        assertFalse(list.get(0).hasRecording());
++        store.appendAfterwards("2026-12-30_03-14-07", List.of("== Afterwards (15 minutes after) ==", " row"));
++        assertTrue(Files.readString(file).contains("== Afterwards (15 minutes after) =="));
++        assertTrue(store.readSummary("2026-12-30_03-14-07").orElseThrow().stream().anyMatch(l -> l.startsWith("Likely cause:")));
++        assertTrue(store.readSummary("../etc").isEmpty());
++        final long from = LocalDateTime.parse("2026-12-30T00:00:00").atZone(ZONE).toEpochSecond();
++        assertEquals(1, store.countBetween(from, from + 86400));
++        assertEquals(0, store.countBetween(from + 86400, from + 2 * 86400));
++    }
++
++    @Test
++    void retention(@TempDir final Path dir) throws IOException {
++        Files.createDirectories(dir.resolve("2026-12-01_10-00-00"));
++        Files.writeString(dir.resolve("2026-12-01_10-00-00/report.txt"), "x");
++        Files.createDirectories(dir.resolve("2026-12-25_10-00-00"));
++        new IncidentStore(dir, ZONE).maintain(LocalDate.of(2026, 12, 30), 14);
++        assertFalse(Files.exists(dir.resolve("2026-12-01_10-00-00")));
++        assertTrue(Files.exists(dir.resolve("2026-12-25_10-00-00")));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/LikelyCauseTest.java b/src/test/java/com/swag617/spaper/data/LikelyCauseTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..38c1de91f98eb7a0e9bfee1ec8f610558a2a5ae1
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/LikelyCauseTest.java
+@@ -0,0 +1,63 @@
++package com.swag617.spaper.data;
++
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class LikelyCauseTest {
++    private static LikelyCause.Inputs in(final long gcMillis, final Map<String, Double> plugins, final Map<String, LikelyCause.IoBlock> io,
++                                         final List<LikelyCause.Place> places) {
++        return new LikelyCause.Inputs(80.0, 20.0, 10_000L, gcMillis, plugins, io, places);
++    }
++
++    @Test
++    void io() {
++        assertEquals("Likely cause: Eco waiting on a network call on the main thread.",
++            LikelyCause.decide(in(0, Map.of(), Map.of("Eco", new LikelyCause.IoBlock(31, "a network call")), List.of())));
++    }
++
++    @Test
++    void gc() {
++        assertEquals("Likely cause: Java garbage collection (memory pressure).", LikelyCause.decide(in(4000, Map.of(), Map.of(), List.of())));
++    }
++
++    @Test
++    void plugin() {
++        assertEquals("Likely cause: ItemsAdder", LikelyCause.decide(in(0, Map.of("ItemsAdder", 35.0, "Other", 2.0), Map.of(), List.of())));
++        assertEquals("Possibly ItemsAdder", LikelyCause.decide(in(0, Map.of("ItemsAdder", 20.0), Map.of(), List.of())));
++    }
++
++    @Test
++    void pluginFloor() {
++        assertEquals("No single cause stood out. See the profile summary below.",
++            LikelyCause.decide(new LikelyCause.Inputs(26.0, 20.0, 10_000L, 0, Map.of("ItemsAdder", 4.0), Map.of(), List.of())));
++    }
++
++    @Test
++    void place() {
++        assertEquals("Likely cause: world (-1200, 340)",
++            LikelyCause.decide(in(0, Map.of(), Map.of(), List.of(new LikelyCause.Place("world (-1200, 340)", 40.0)))));
++    }
++
++    @Test
++    void nothing() {
++        assertEquals("No single cause stood out. See the profile summary below.", LikelyCause.decide(in(0, Map.of(), Map.of(), List.of())));
++    }
++
++    @Test
++    void order() {
++        final Map<String, LikelyCause.IoBlock> io = Map.of("Eco", new LikelyCause.IoBlock(31, "a file"));
++        final List<LikelyCause.Place> places = List.of(new LikelyCause.Place("world (0, 0)", 40.0));
++        assertEquals("Likely cause: Eco waiting on a file on the main thread.", LikelyCause.decide(in(4000, Map.of("P", 35.0), io, places)));
++        assertEquals("Likely cause: Java garbage collection (memory pressure).", LikelyCause.decide(in(4000, Map.of("P", 35.0), Map.of(), places)));
++        assertEquals("Likely cause: P", LikelyCause.decide(in(0, Map.of("P", 35.0), Map.of(), places)));
++    }
++
++    @Test
++    void noExtraNoBlame() {
++        assertEquals("No single cause stood out. See the profile summary below.",
++            LikelyCause.decide(new LikelyCause.Inputs(20.0, 25.0, 10_000L, 0, Map.of("P", 10.0), Map.of(), List.of())));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java b/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java
+index a929a1b2dbab21ca685a1f06c4de9bcad13abf81..db5cf9c54bef1a1d844cbc10234662fcd4931310 100644
+--- a/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java
++++ b/src/test/java/com/swag617/spaper/data/PluginCostTrackerTest.java
+@@ -128,6 +128,35 @@ class PluginCostTrackerTest {
+         assertTrue(!minute.containsKey("Stray"));
+     }
+ 
++    @Test
++    void atTickStartExcludesCurrentTick() {
++        at(0); this.tracker.enter(); at(3); this.tracker.exit("A", CostKind.EVENT);
++        this.tracker.onTick();
++        at(10); this.tracker.enter(); at(15); this.tracker.exit("A", CostKind.EVENT);
++        at(16); this.tracker.enter(); at(18); this.tracker.exit("B", CostKind.TASK);
++        final PluginCostTracker.Snapshot start = this.tracker.atTickStart();
++        assertEquals(3L * MS, start.nanos().get("A"));
++        assertTrue(!start.nanos().containsKey("B") || start.nanos().get("B") == 0L);
++        assertEquals(1L, start.ticks());
++    }
++
++    @Test
++    void markKeepsValuesAtLastMark() {
++        at(0); this.tracker.enter(); at(4); this.tracker.exit("A", CostKind.EVENT);
++        this.tracker.onTick();
++        this.tracker.mark();
++        at(10); this.tracker.enter(); at(30); this.tracker.exit("A", CostKind.EVENT);
++        at(31); this.tracker.enter(); at(33); this.tracker.exit("New", CostKind.EVENT);
++        this.tracker.onTick();
++        final PluginCostTracker.Snapshot marked = this.tracker.marked();
++        assertEquals(4L * MS, marked.nanos().get("A"));
++        assertTrue(!marked.nanos().containsKey("New"));
++        assertEquals(1L, marked.ticks());
++        final java.util.Map<String, Long> diff = PluginCostTracker.Snapshot.minus(this.tracker.atTickStart(), marked);
++        assertEquals(20L * MS, diff.get("A"));
++        assertEquals(2L * MS, diff.get("New"));
++    }
++
+     private void minute(final String plugin, final long ms, final int ticks) {
+         final long base = this.clock.get() / MS;
+         at(base); this.tracker.enter();
