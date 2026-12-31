@@ -1,0 +1,625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:35:03 -0500
+Subject: [PATCH] Data: flight recorder for incidents
+
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index 79c90c12f5372901e464141342e88c80185e6bd9..58d6aeb073b68379888c211d08e92163acc66642 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -149,6 +149,21 @@ public final class SPaperData implements DataHost {
+             SPaperConfig.dataIncidentSpikeMs, SPaperConfig.dataIncidentFreezeSeconds, SPaperConfig.dataIncidentMaxPerDay);
+     }
+ 
++    @Override
++    public boolean flightRecorderEnabled() {
++        return SPaperConfig.dataFlightRecorderEnabled;
++    }
++
++    @Override
++    public int flightRecorderWindowMinutes() {
++        return SPaperConfig.dataFlightRecorderWindowMinutes;
++    }
++
++    @Override
++    public long flightRecorderMaxDiskMb() {
++        return SPaperConfig.dataFlightRecorderMaxDiskMb;
++    }
++
+     @Override
+     public java.util.List<com.swag617.spaper.diagnostics.PluginRef> plugins() {
+         return SPaperDiagnostics.pluginRefs();
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index 188dc1edbe43b464f93a1f1aac3b993c8220692f..06d6de052ae7b6060f6c90fac5c024300f416032 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -4,8 +4,12 @@ import com.swag617.spaper.diagnostics.Blame;
+ import com.swag617.spaper.diagnostics.Diagnostics;
+ import com.swag617.spaper.diagnostics.ErrorGroup;
+ import com.swag617.spaper.diagnostics.PluginBlame;
++import java.io.IOException;
+ import java.lang.management.GarbageCollectorMXBean;
+ import java.lang.management.ManagementFactory;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Duration;
+ import java.time.LocalDate;
+ import java.time.ZoneId;
+ import java.util.ArrayDeque;
+@@ -48,6 +52,7 @@ public final class Data {
+     private final @Nullable IncidentDetector detector;
+     private final @Nullable FreezeWatchdog watchdog;
+     private final List<GarbageCollectorMXBean> pauseCollectors;
++    private final @Nullable JfrSession jfr;
+ 
+     // main thread only
+     private volatile @Nullable Thread mainThread;
+@@ -116,6 +121,9 @@ public final class Data {
+             }
+         }
+         this.pauseCollectors = List.copyOf(collectors);
++        this.jfr = host.flightRecorderEnabled()
++            ? JfrSession.start(new JfrSession.Settings(true, Duration.ofMinutes(host.flightRecorderWindowMinutes()), 256L * MB), host::log).orElse(null)
++            : null;
+         if (host.incidentsEnabled()) {
+             final IncidentDetector.Settings settings = host.incidentSettings();
+             this.detector = new IncidentDetector(settings, this.zone);
+@@ -165,6 +173,10 @@ public final class Data {
+         return this.incidents;
+     }
+ 
++    public @Nullable JfrSession jfr() {
++        return this.jfr;
++    }
++
+     /** Runs {@code job} on the data thread (for commands that read files). */
+     public void runAsync(final String what, final Runnable job) {
+         this.submit(what, job);
+@@ -279,6 +291,9 @@ public final class Data {
+         } catch (final InterruptedException e) {
+             Thread.currentThread().interrupt();
+         }
++        if (this.jfr != null) {
++            this.jfr.close();
++        }
+     }
+ 
+     // ---- incidents: main thread and freeze watchdog ----
+@@ -501,7 +516,9 @@ public final class Data {
+         }
+         report.health(this.minutesBetween(closed.openedMillis() - 15L * 60_000L, closed.closedMillis()));
+         report.errors(errors);
++        this.addProfile(report, closed.openedMillis(), closed.closedMillis());
+         this.incidents.write(report);
++        this.capRecordings();
+         this.pastIncidents.addLast(new long[] {closed.openedMillis(), closed.closedMillis()});
+         while (this.pastIncidents.size() > 50) {
+             this.pastIncidents.removeFirst();
+@@ -519,7 +536,9 @@ public final class Data {
+             .pluginsUnavailable("Not available until the server recovers.")
+             .health(this.minutesBetween(openedMillis - 15L * 60_000L, nowMillis))
+             .errorsUnavailable("Not available until the server recovers.");
++        this.addProfile(report, openedMillis, nowMillis);
+         this.incidents.write(report);
++        this.capRecordings();
+         this.host.log("[SPaper] Preliminary freeze report: spaper-data/incidents/" + id + "/report.txt");
+     }
+ 
+@@ -560,10 +579,46 @@ public final class Data {
+         }
+         trace.add(" The full vanilla crash report is in the crash-reports folder.");
+         report.addSection("Crash", trace);
++        this.addProfile(report, closed.openedMillis() - 60_000L, closed.closedMillis());
+         this.incidents.write(report);
++        this.capRecordings();
+         this.host.log("[SPaper] Crash incident written: spaper-data/incidents/" + id + "/report.txt");
+     }
+ 
++    /** Dumps the flight recorder into the incident folder and adds its Profile summary. */
++    private void addProfile(final IncidentReport report, final long fromMillis, final long toMillis) {
++        final JfrSession session = this.jfr;
++        if (session == null) {
++            return;
++        }
++        final Path recording = this.incidents.folder(report.id()).resolve("recording.jfr");
++        try {
++            Files.createDirectories(recording.getParent());
++        } catch (final IOException e) {
++            report.addSection("Profile summary", List.of(" Could not create the incident folder: " + e.getMessage()));
++            return;
++        }
++        if (!session.dump(recording)) {
++            report.addSection("Profile summary", List.of(" The flight recorder could not write a recording for this incident."));
++            return;
++        }
++        final Thread main = this.mainThread;
++        try {
++            final List<com.swag617.spaper.diagnostics.PluginRef> plugins = this.host.plugins();
++            final JfrSummary summary = JfrSummary.summarize(recording, main == null ? -1L : main.threadId(), fromMillis, toMillis,
++                loader -> PluginBlame.pluginForClassLoader(loader, plugins));
++            report.addSection("Profile summary", summary.render());
++        } catch (final IOException | RuntimeException e) {
++            report.addSection("Profile summary", List.of(" Could not read the recording: " + e.getMessage(), " " + JfrSummary.HOW_TO_OPEN));
++        }
++    }
++
++    private void capRecordings() {
++        if (this.jfr != null) {
++            this.incidents.capRecordings(this.host.flightRecorderMaxDiskMb() * MB);
++        }
++    }
++
+     private static List<IncidentReport.ErrorLine> newErrorsSince(final long fromMillis) {
+         final Diagnostics diagnostics = Diagnostics.current();
+         if (diagnostics == null) {
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index 933b23d5d85e876d8129b88326d5352dd20523aa..348702a762d04083e3b4eecc6c9bd7b0e8e30410 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -35,6 +35,12 @@ public interface DataHost {
+ 
+     IncidentDetector.Settings incidentSettings();
+ 
++    boolean flightRecorderEnabled();
++
++    int flightRecorderWindowMinutes();
++
++    long flightRecorderMaxDiskMb();
++
+     /** Installed plugins, for blaming a crash's stack trace (Stage 1's plugin list). */
+     java.util.List<com.swag617.spaper.diagnostics.PluginRef> plugins();
+ 
+diff --git a/src/main/java/com/swag617/spaper/data/IncidentStore.java b/src/main/java/com/swag617/spaper/data/IncidentStore.java
+index 4a76bf07f3ccea4c4cf9ff97430f919639170284..ca15a6f114be01408e411d780f5d659835b2c49e 100644
+--- a/src/main/java/com/swag617/spaper/data/IncidentStore.java
++++ b/src/main/java/com/swag617/spaper/data/IncidentStore.java
+@@ -184,6 +184,27 @@ public final class IncidentStore {
+         }
+     }
+ 
++    /** Keeps the newest recordings within {@code maxBytes} in total; older recording.jfr files go, reports stay. */
++    public synchronized void capRecordings(final long maxBytes) {
++        long total = 0L;
++        for (final String id : this.ids(Integer.MAX_VALUE)) {
++            final Path jfr = this.folder(id).resolve("recording.jfr");
++            try {
++                if (!Files.exists(jfr)) {
++                    continue;
++                }
++                final long size = Files.size(jfr);
++                if (total + size > maxBytes) {
++                    Files.deleteIfExists(jfr);
++                } else {
++                    total += size;
++                }
++            } catch (final IOException ignored) {
++                // retried after the next incident
++            }
++        }
++    }
++
+     private @Nullable Long startOf(final String id) {
+         try {
+             return LocalDateTime.parse(id, ID_FORMAT).atZone(this.zone).toEpochSecond();
+diff --git a/src/main/java/com/swag617/spaper/data/JfrSession.java b/src/main/java/com/swag617/spaper/data/JfrSession.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7805f620ee3215738cdf409ee62b695abfb02d06
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/JfrSession.java
+@@ -0,0 +1,74 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.nio.file.Path;
++import java.time.Duration;
++import java.util.Optional;
++import java.util.function.Consumer;
++import jdk.jfr.FlightRecorder;
++import jdk.jfr.consumer.RecordedEvent;
++import jdk.jfr.consumer.RecordingStream;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * One continuous JDK Flight Recorder stream, kept to the last {@code maxAge} on disk (JFR's
++ * own repository in the JVM temp folder). Incidents {@link #dump} it into their folder; the
++ * main-thread I/O detector subscribes to events through {@link #onEvent}.
++ */
++@DefaultQualifier(NonNull.class)
++public final class JfrSession implements AutoCloseable {
++    public record Settings(boolean profile, Duration maxAge, long maxBytes) {
++    }
++
++    private final RecordingStream stream;
++
++    private JfrSession(final RecordingStream stream) {
++        this.stream = stream;
++    }
++
++    /** Empty (after one log line) when JFR is missing or disabled in this JVM. */
++    public static Optional<JfrSession> start(final Settings settings, final Consumer<String> log) {
++        try {
++            if (!FlightRecorder.isAvailable()) {
++                log.accept("[SPaper] Flight recorder unavailable in this Java runtime; incident reports will have no profile.");
++                return Optional.empty();
++            }
++            final RecordingStream stream = new RecordingStream();
++            stream.setMaxAge(settings.maxAge());
++            stream.setMaxSize(settings.maxBytes());
++            if (settings.profile()) {
++                stream.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(20));
++                stream.enable("jdk.GarbageCollection");
++                stream.enable("jdk.ThreadPark").withThreshold(Duration.ofMillis(10)).withStackTrace();
++                stream.enable("jdk.JavaMonitorEnter").withThreshold(Duration.ofMillis(10)).withStackTrace();
++            }
++            stream.startAsync();
++            return Optional.of(new JfrSession(stream));
++        } catch (final RuntimeException | LinkageError e) {
++            log.accept("[SPaper] Flight recorder could not start (" + e + "); incident reports will have no profile.");
++            return Optional.empty();
++        }
++    }
++
++    /** Enables {@code eventName} at {@code threshold} (with stack traces) and calls {@code handler} on the stream's thread. */
++    public void onEvent(final String eventName, final Duration threshold, final Consumer<RecordedEvent> handler) {
++        this.stream.enable(eventName).withThreshold(threshold).withStackTrace();
++        this.stream.onEvent(eventName, handler);
++    }
++
++    /** Writes the retained window to {@code target}; false if JFR refused. */
++    public boolean dump(final Path target) {
++        try {
++            this.stream.dump(target);
++            return true;
++        } catch (final IOException | RuntimeException e) {
++            return false;
++        }
++    }
++
++    @Override
++    public void close() {
++        this.stream.close();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/data/JfrSummary.java b/src/main/java/com/swag617/spaper/data/JfrSummary.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e27dcd8045045a4c270e9001f600afde06501935
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/data/JfrSummary.java
+@@ -0,0 +1,135 @@
++package com.swag617.spaper.data;
++
++import java.io.IOException;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Optional;
++import java.util.function.Function;
++import jdk.jfr.consumer.RecordedClass;
++import jdk.jfr.consumer.RecordedClassLoader;
++import jdk.jfr.consumer.RecordedEvent;
++import jdk.jfr.consumer.RecordedFrame;
++import jdk.jfr.consumer.RecordedMethod;
++import jdk.jfr.consumer.RecordedStackTrace;
++import jdk.jfr.consumer.RecordedThread;
++import jdk.jfr.consumer.RecordingFile;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * The "Profile summary" section: main-thread execution samples in an incident window, each
++ * blamed on the first frame from the top whose class loader belongs to a plugin (else
++ * "server"), plus the hottest top-of-stack methods and GC pause time.
++ */
++@DefaultQualifier(NonNull.class)
++public record JfrSummary(int mainSamples, Map<String, Integer> pluginSamples, List<HotMethod> hotMethods, long gcPauseMillis) {
++    public static final String HOW_TO_OPEN = "Open recording.jfr in JDK Mission Control or IntelliJ IDEA for the full profile.";
++
++    public record HotMethod(String method, int samples) {
++    }
++
++    public static JfrSummary summarize(final Path jfr, final long mainThreadId, final long fromMillis, final long toMillis,
++                                       final Function<@Nullable String, Optional<String>> pluginForLoader) throws IOException {
++        final Instant from = Instant.ofEpochMilli(fromMillis);
++        final Instant to = Instant.ofEpochMilli(toMillis);
++        int samples = 0;
++        long gcNanos = 0L;
++        final Map<String, Integer> byPlugin = new HashMap<>();
++        final Map<String, Integer> byMethod = new HashMap<>();
++        final Map<String, Optional<String>> loaderCache = new HashMap<>();
++        try (RecordingFile file = new RecordingFile(jfr)) {
++            while (file.hasMoreEvents()) {
++                final RecordedEvent event = file.readEvent();
++                final Instant at = event.getStartTime();
++                if (at.isBefore(from) || at.isAfter(to)) {
++                    continue;
++                }
++                final String name = event.getEventType().getName();
++                if (name.equals("jdk.GarbageCollection")) {
++                    if (event.hasField("sumOfPauses")) {
++                        gcNanos += event.getDuration("sumOfPauses").toNanos();
++                    }
++                    continue;
++                }
++                if (!name.equals("jdk.ExecutionSample")) {
++                    continue;
++                }
++                final @Nullable RecordedThread thread = event.getThread("sampledThread");
++                final @Nullable RecordedStackTrace stack = event.getStackTrace();
++                if (thread == null || thread.getJavaThreadId() != mainThreadId || stack == null || stack.getFrames().isEmpty()) {
++                    continue;
++                }
++                samples++;
++                final List<RecordedFrame> frames = stack.getFrames();
++                byMethod.merge(methodName(frames.get(0).getMethod()), 1, Integer::sum);
++                String plugin = "server";
++                for (final RecordedFrame frame : frames) {
++                    final @Nullable String loader = loaderName(frame.getMethod());
++                    final Optional<String> owner = loaderCache.computeIfAbsent(loader == null ? "" : loader,
++                        key -> pluginForLoader.apply(key.isEmpty() ? null : key));
++                    if (owner.isPresent()) {
++                        plugin = owner.get();
++                        break;
++                    }
++                }
++                byPlugin.merge(plugin, 1, Integer::sum);
++            }
++        }
++        final List<HotMethod> hot = byMethod.entrySet().stream()
++            .sorted(Map.Entry.<String, Integer>comparingByValue().reversed().thenComparing(Map.Entry::getKey))
++            .limit(10)
++            .map(e -> new HotMethod(e.getKey(), e.getValue()))
++            .toList();
++        return new JfrSummary(samples, Map.copyOf(byPlugin), hot, gcNanos / 1_000_000L);
++    }
++
++    private static @Nullable String loaderName(final @Nullable RecordedMethod method) {
++        if (method == null) {
++            return null;
++        }
++        final @Nullable RecordedClass type = method.getType();
++        final @Nullable RecordedClassLoader loader = type == null ? null : type.getClassLoader();
++        return loader == null ? null : loader.getName();
++    }
++
++    private static String methodName(final @Nullable RecordedMethod method) {
++        if (method == null) {
++            return "?";
++        }
++        final @Nullable RecordedClass type = method.getType();
++        return (type == null ? "?" : type.getName()) + "." + method.getName();
++    }
++
++    public List<String> render() {
++        final List<String> out = new ArrayList<>();
++        if (this.mainSamples == 0) {
++            out.add(" No main-thread samples in the incident window.");
++        } else {
++            out.add(String.format(Locale.ROOT, " Main-thread samples: %,d. Share by plugin (first plugin frame from the top):", this.mainSamples));
++            final Map<String, Integer> sorted = new LinkedHashMap<>();
++            this.pluginSamples.entrySet().stream()
++                .sorted(Map.Entry.<String, Integer>comparingByValue().reversed().thenComparing(Map.Entry::getKey))
++                .forEach(e -> sorted.put(e.getKey(), e.getValue()));
++            sorted.forEach((plugin, n) -> out.add(String.format(Locale.ROOT, "   %-20s %3d%%  (%,d)", plugin, Math.round(n * 100.0 / this.mainSamples), n)));
++            out.add(" Hottest methods (top of stack):");
++            for (final HotMethod m : this.hotMethods) {
++                out.add(String.format(Locale.ROOT, "   %,6d  %s", m.samples(), m.method()));
++            }
++        }
++        out.add(String.format(Locale.ROOT, " GC pauses in the window: %,d ms", this.gcPauseMillis));
++        out.add(" " + HOW_TO_OPEN);
++        return out;
++    }
++
++    static Comparator<HotMethod> bySamples() {
++        return Comparator.comparingInt(HotMethod::samples).reversed();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java b/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java
+index 58ecaac020f1cb7a59b336816a036a562c091e24..7c6c9f06c95ad71a4d91135a486a60b0cd946250 100644
+--- a/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java
++++ b/src/main/java/com/swag617/spaper/diagnostics/PluginBlame.java
+@@ -49,6 +49,19 @@ public final class PluginBlame {
+         return new Blame(Blame.SERVER, Blame.Confidence.NONE, null);
+     }
+ 
++    /** The plugin whose class loader has exactly this name (a jar file name such as {@code ItemsAdder_4.0.16.jar}). */
++    public static Optional<String> pluginForClassLoader(final @Nullable String loaderName, final List<PluginRef> plugins) {
++        if (loaderName == null) {
++            return Optional.empty();
++        }
++        for (final PluginRef plugin : plugins) {
++            if (loaderName.equals(plugin.classLoaderName())) {
++                return Optional.of(plugin.name());
++            }
++        }
++        return Optional.empty();
++    }
++
+     public static String describe(final Blame blame, final Optional<String> knownIssue) {
+         final StringBuilder line = new StringBuilder("[SPaper] ");
+         switch (blame.confidence()) {
+diff --git a/src/test/java/com/swag617/spaper/data/FakeDataHost.java b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+index aa66818484e311d9d77c053606cc358a9b7751e1..67e984b41ea170cf93a0fef153bff477eb1a60e5 100644
+--- a/src/test/java/com/swag617/spaper/data/FakeDataHost.java
++++ b/src/test/java/com/swag617/spaper/data/FakeDataHost.java
+@@ -13,6 +13,7 @@ final class FakeDataHost implements DataHost {
+     int retention = 14;
+     boolean pluginCost = true;
+     boolean incidents = true;
++    boolean flightRecorder = false;
+     IncidentDetector.Settings incidentSettings = new IncidentDetector.Settings(50, 10, 1000, 10, 20);
+     final List<String> logged = new ArrayList<>();
+ 
+@@ -30,4 +31,7 @@ final class FakeDataHost implements DataHost {
+     @Override public boolean incidentsEnabled() { return this.incidents; }
+     @Override public IncidentDetector.Settings incidentSettings() { return this.incidentSettings; }
+     @Override public List<com.swag617.spaper.diagnostics.PluginRef> plugins() { return List.of(); }
++    @Override public boolean flightRecorderEnabled() { return this.flightRecorder; }
++    @Override public int flightRecorderWindowMinutes() { return 5; }
++    @Override public long flightRecorderMaxDiskMb() { return 500L; }
+ }
+diff --git a/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java b/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java
+index 11f74c9f5a1e4435041cbce76fd1622efe2247a7..b9b872d1254d7f0cda0cdcb1beccd69c00c46272 100644
+--- a/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java
++++ b/src/test/java/com/swag617/spaper/data/IncidentStoreTest.java
+@@ -45,6 +45,25 @@ class IncidentStoreTest {
+         assertEquals(0, store.countBetween(from + 86400, from + 2 * 86400));
+     }
+ 
++    @Test
++    void capRecordingsDeletesOldestJfrKeepsReports(@TempDir final Path dir) throws IOException {
++        final String[] ids = {"2026-12-28_10-00-00", "2026-12-29_10-00-00", "2026-12-30_10-00-00"};
++        for (final String id : ids) {
++            Files.createDirectories(dir.resolve(id));
++            Files.writeString(dir.resolve(id).resolve("report.txt"), "x");
++            try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(dir.resolve(id).resolve("recording.jfr").toFile(), "rw")) {
++                f.setLength(300L * 1024L * 1024L);
++            }
++        }
++        new IncidentStore(dir, ZONE).capRecordings(500L * 1024L * 1024L);
++        assertFalse(Files.exists(dir.resolve(ids[0]).resolve("recording.jfr")));
++        assertFalse(Files.exists(dir.resolve(ids[1]).resolve("recording.jfr")));
++        assertTrue(Files.exists(dir.resolve(ids[2]).resolve("recording.jfr")));
++        for (final String id : ids) {
++            assertTrue(Files.exists(dir.resolve(id).resolve("report.txt")));
++        }
++    }
++
+     @Test
+     void retention(@TempDir final Path dir) throws IOException {
+         Files.createDirectories(dir.resolve("2026-12-01_10-00-00"));
+diff --git a/src/test/java/com/swag617/spaper/data/JfrSummaryTest.java b/src/test/java/com/swag617/spaper/data/JfrSummaryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb76c2d2faf15d0e4ac168951ad3e2f28302c1c1
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/data/JfrSummaryTest.java
+@@ -0,0 +1,90 @@
++package com.swag617.spaper.data;
++
++import java.nio.file.Path;
++import java.time.Duration;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import jdk.jfr.FlightRecorder;
++import jdk.jfr.Recording;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++class JfrSummaryTest {
++    @TempDir
++    static Path dir;
++    private static Path file;
++    private static long spinStart;
++    private static long spinEnd;
++    private static long threadId;
++
++    /** CPU-bound work that rarely reads the clock (JFR cannot walk a stack inside System.nanoTime). */
++    static long busyFixtureMethod(final long untilNanos) {
++        long x = 1L;
++        while (System.nanoTime() < untilNanos) {
++            for (int i = 0; i < 200_000; i++) {
++                x = x * 6364136223846793005L + 1442695040888963407L;
++                x ^= x >>> 29;
++            }
++        }
++        return x;
++    }
++
++    @BeforeAll
++    static void record() throws Exception {
++        if (!FlightRecorder.isAvailable()) {
++            return;
++        }
++        try (Recording recording = new Recording()) {
++            recording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(10));
++            recording.start();
++            Thread.sleep(300L);
++            spinStart = System.currentTimeMillis();
++            busyFixtureMethod(System.nanoTime() + 1_000_000_000L);
++            spinEnd = System.currentTimeMillis();
++            recording.stop();
++            file = dir.resolve("test.jfr");
++            recording.dump(file);
++        }
++        threadId = Thread.currentThread().threadId();
++    }
++
++    @Test
++    void summarizesBusyMethod() throws Exception {
++        assumeTrue(FlightRecorder.isAvailable() && file != null);
++        final JfrSummary summary = JfrSummary.summarize(file, threadId, spinStart, spinEnd, name -> Optional.empty());
++        assertTrue(summary.mainSamples() > 20, "samples: " + summary.mainSamples());
++        assertEquals(Map.of("server", summary.mainSamples()), summary.pluginSamples());
++        assertTrue(summary.hotMethods().stream().anyMatch(m -> m.method().contains("busyFixtureMethod")), summary.hotMethods().toString());
++    }
++
++    @Test
++    void windowFilters() throws Exception {
++        assumeTrue(FlightRecorder.isAvailable() && file != null);
++        final JfrSummary summary = JfrSummary.summarize(file, threadId, spinStart - 200_000L, spinStart - 100_000L, name -> Optional.empty());
++        assertEquals(0, summary.mainSamples());
++    }
++
++    @Test
++    void pluginAttributionUsesLoaderName() throws Exception {
++        assumeTrue(FlightRecorder.isAvailable() && file != null);
++        final JfrSummary summary = JfrSummary.summarize(file, threadId, spinStart, spinEnd,
++            name -> "app".equals(name) ? Optional.of("FixturePlugin") : Optional.empty());
++        assertTrue(summary.pluginSamples().getOrDefault("FixturePlugin", 0) > summary.mainSamples() / 2, summary.pluginSamples().toString());
++    }
++
++    @Test
++    void renderEndsWithHowToOpen() {
++        final JfrSummary summary = new JfrSummary(40, Map.of("ItemsAdder", 30, "server", 10),
++            List.of(new JfrSummary.HotMethod("dev.lone.Foo.bar", 25)), 12L);
++        final List<String> lines = summary.render();
++        assertEquals("Open recording.jfr in JDK Mission Control or IntelliJ IDEA for the full profile.", lines.get(lines.size() - 1).trim());
++        assertTrue(lines.stream().anyMatch(l -> l.contains("ItemsAdder") && l.contains("75%")), lines.toString());
++        assertTrue(lines.stream().anyMatch(l -> l.contains("dev.lone.Foo.bar")), lines.toString());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/diagnostics/PluginBlameLoaderTest.java b/src/test/java/com/swag617/spaper/diagnostics/PluginBlameLoaderTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c77c31841683ad0d1bbe60711cb1b512eb082fa5
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/diagnostics/PluginBlameLoaderTest.java
+@@ -0,0 +1,24 @@
++package com.swag617.spaper.diagnostics;
++
++import java.util.List;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class PluginBlameLoaderTest {
++    private static final List<PluginRef> PLUGINS = List.of(
++        new PluginRef("ItemsAdder", "4.0.16", "ItemsAdder_4.0.16.jar", "dev.lone.itemsadder", true),
++        new PluginRef("NoLoader", "1.0", null, null, true));
++
++    @Test
++    void mapsJarLoaderName() {
++        assertEquals(Optional.of("ItemsAdder"), PluginBlame.pluginForClassLoader("ItemsAdder_4.0.16.jar", PLUGINS));
++    }
++
++    @Test
++    void nullAndAppAreNotPlugins() {
++        assertEquals(Optional.empty(), PluginBlame.pluginForClassLoader(null, PLUGINS));
++        assertEquals(Optional.empty(), PluginBlame.pluginForClassLoader("app", PLUGINS));
++    }
++}

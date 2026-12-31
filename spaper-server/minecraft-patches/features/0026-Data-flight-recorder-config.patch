@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:35:03 -0500
+Subject: [PATCH] Data: flight recorder config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 74ceef5d2a52ee6056ab96ef033f2368a5838640..9cad0a8489ef77aa71f59bd1be12bb5ec1e20951 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -186,6 +186,17 @@ public final class SPaperConfig {
+         dataIncidentMaxPerDay = Math.max(1, getInt("data.incidents.max-per-day", 20));
+     }
+ 
++    // Data: continuous JDK Flight Recorder recording, dumped into each incident folder.
++    public static boolean dataFlightRecorderEnabled;
++    public static int dataFlightRecorderWindowMinutes;
++    public static int dataFlightRecorderMaxDiskMb;
++
++    private static void dataFlightRecorder() {
++        dataFlightRecorderEnabled = getBoolean("data.flight-recorder.enabled", true);
++        dataFlightRecorderWindowMinutes = Math.max(1, Math.min(30, getInt("data.flight-recorder.window-minutes", 5)));
++        dataFlightRecorderMaxDiskMb = Math.max(50, getInt("data.flight-recorder.max-disk-mb", 500));
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
