@@ -273,10 +273,10 @@ index 0000000000000000000000000000000000000000..1e99af4a5644b94f2479bf045d3d0d7f
 +}
 diff --git a/src/main/java/com/swag617/spaper/data/BootStore.java b/src/main/java/com/swag617/spaper/data/BootStore.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0810f8766eee40ad0878b76b9128e18657e96b8d
+index 0000000000000000000000000000000000000000..cad1fe5dcd26e68febc93f74c7644890035ee36f
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/data/BootStore.java
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,85 @@
 +package com.swag617.spaper.data;
 +
 +import java.io.IOException;
@@ -284,6 +284,7 @@ index 0000000000000000000000000000000000000000..0810f8766eee40ad0878b76b9128e186
 +import java.nio.file.Files;
 +import java.nio.file.NoSuchFileException;
 +import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
 +import java.nio.file.StandardOpenOption;
 +import java.util.ArrayList;
 +import java.util.List;
@@ -308,6 +309,37 @@ index 0000000000000000000000000000000000000000..0810f8766eee40ad0878b76b9128e186
 +            Files.writeString(this.file, r.toJson() + "\n", StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
 +        } catch (final IOException e) {
 +            LOGGER.warn("[SPaper] Could not write {}: {}", this.file, e.toString());
++        }
++    }
++
++    /**
++     * Drops boots older than {@code keepFromEpochSec}, keeping the newest older one as the baseline the
++     * first kept boot is compared against (and always the newest boot). Rewrites the file atomically,
++     * and only when something is dropped.
++     */
++    public synchronized void prune(final long keepFromEpochSec) {
++        final List<BootRecord> all = this.readAll();
++        int firstKept = all.size();
++        for (int i = 0; i < all.size(); i++) {
++            if (all.get(i).t() >= keepFromEpochSec) {
++                firstKept = i;
++                break;
++            }
++        }
++        final int from = Math.max(0, firstKept - 1);
++        if (from == 0) {
++            return;
++        }
++        final StringBuilder out = new StringBuilder();
++        for (final BootRecord r : all.subList(from, all.size())) {
++            out.append(r.toJson()).append('\n');
++        }
++        final Path tmp = this.file.resolveSibling(this.file.getFileName() + ".tmp");
++        try {
++            Files.writeString(tmp, out, StandardCharsets.UTF_8);
++            Files.move(tmp, this.file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++        } catch (final IOException e) {
++            LOGGER.warn("[SPaper] Could not prune {}: {}", this.file, e.toString());
 +        }
 +    }
 +
@@ -468,7 +500,7 @@ index 0000000000000000000000000000000000000000..5e61a9728518a1de119c6d1014a6ea02
 +    }
 +}
 diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
-index f0f8afe8441749ef71868ad106a6cbb7327cffaa..5a875c678d753a2b96948af1db80d59469b43474 100644
+index f0f8afe8441749ef71868ad106a6cbb7327cffaa..27b4a63c3b96c0b367f878357436c2ccb97b3b78 100644
 --- a/src/main/java/com/swag617/spaper/data/Data.java
 +++ b/src/main/java/com/swag617/spaper/data/Data.java
 @@ -49,6 +49,7 @@ public final class Data {
@@ -526,11 +558,14 @@ index f0f8afe8441749ef71868ad106a6cbb7327cffaa..5a875c678d753a2b96948af1db80d594
          this.incidents.write(report);
          this.capRecordings();
          this.host.log("[SPaper] Crash incident written: spaper-data/incidents/" + id + "/report.txt");
-@@ -645,6 +665,103 @@ public final class Data {
+@@ -645,6 +665,107 @@ public final class Data {
          }
      }
  
 +    // ---- change tracking (data thread) ----
++
++    /** {@code /spaper changes} and the regression check look back this far; boots.jsonl keeps the same span. */
++    private static final long CHANGE_WINDOW_SECONDS = 30L * 86_400L;
 +
 +    private void recordBoot(final long t, final String server, final List<DataHost.PluginJar> jars, final List<Path> configs) {
 +        final List<BootRecord.PluginEntry> plugins = new ArrayList<>();
@@ -558,6 +593,7 @@ index f0f8afe8441749ef71868ad106a6cbb7327cffaa..5a875c678d753a2b96948af1db80d594
 +            }
 +        }
 +        this.boots.append(new BootRecord(t, server, System.getProperty("java.version", "?"), plugins, fingerprints));
++        this.boots.prune(t - CHANGE_WINDOW_SECONDS);
 +        this.regressionNotice();
 +    }
 +
@@ -566,7 +602,7 @@ index f0f8afe8441749ef71868ad106a6cbb7327cffaa..5a875c678d753a2b96948af1db80d594
 +        final long now = System.currentTimeMillis() / 1000L;
 +        final List<RegressionCheck.Group> groups = new ArrayList<>();
 +        for (final RegressionCheck.Group g : RegressionCheck.groups(this.boots.readAll(), now)) {
-+            if (g.boot().t() >= now - 30L * 86_400L) {
++            if (g.boot().t() >= now - CHANGE_WINDOW_SECONDS) {
 +                groups.add(g);
 +            }
 +        }
@@ -944,10 +980,10 @@ index 0000000000000000000000000000000000000000..0c0506d05bd1a5b46076baab89e906f9
 +}
 diff --git a/src/test/java/com/swag617/spaper/data/BootStoreTest.java b/src/test/java/com/swag617/spaper/data/BootStoreTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6128f6462a4e0fb59cf38e88322eb2fc0d6a437
+index 0000000000000000000000000000000000000000..d8a128ee5144525332cc2c169a2ada27844cf699
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/data/BootStoreTest.java
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,42 @@
 +package com.swag617.spaper.data;
 +
 +import java.nio.file.Files;
@@ -971,6 +1007,23 @@ index 0000000000000000000000000000000000000000..c6128f6462a4e0fb59cf38e88322eb2f
 +        store.append(two);
 +        assertEquals(List.of(one, two), store.readAll());
 +        assertEquals(List.of(), new BootStore(dir.resolve("missing.jsonl")).readAll());
++    }
++
++    @Test
++    void pruneKeepsBaseline(@TempDir final Path dir) throws Exception {
++        final BootStore store = new BootStore(dir.resolve("boots.jsonl"));
++        final List<BootRecord> all = List.of(boot(100L), boot(200L), boot(300L), boot(400L));
++        all.forEach(store::append);
++        store.prune(50L);
++        assertEquals(all, store.readAll(), "nothing older than the cutoff: nothing dropped");
++        store.prune(250L);
++        assertEquals(List.of(boot(200L), boot(300L), boot(400L)), store.readAll(), "the last boot before the cutoff stays as the baseline");
++        store.prune(1000L);
++        assertEquals(List.of(boot(400L)), store.readAll(), "the newest boot always stays");
++    }
++
++    private static BootRecord boot(final long t) {
++        return new BootRecord(t, "S" + t, "25", List.of(new BootRecord.PluginEntry("A", "1." + t, "aa")), Map.of("spaper.yml", "11"));
 +    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/data/ChangesViewTest.java b/src/test/java/com/swag617/spaper/data/ChangesViewTest.java

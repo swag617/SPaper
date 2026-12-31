@@ -375,10 +375,10 @@ index 0000000000000000000000000000000000000000..3217b4bd0ac0838e62dd458de09e5516
 +}
 diff --git a/src/main/java/com/swag617/spaper/data/IoGroups.java b/src/main/java/com/swag617/spaper/data/IoGroups.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3419643b235b2a492eb5338ee0b0034401d787a9
+index 0000000000000000000000000000000000000000..5cc5f6913f3c9d7ef7599b9e6871349ffe181b13
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/data/IoGroups.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,161 @@
 +package com.swag617.spaper.data;
 +
 +import java.util.ArrayDeque;
@@ -460,11 +460,13 @@ index 0000000000000000000000000000000000000000..3419643b235b2a492eb5338ee0b00344
 +        }
 +        final String key = e.plugin() + '\u0000' + e.kind() + '\u0000' + e.where();
 +        Group group = this.groups.get(key);
-+        final boolean first = group == null;
++        // Only a stored group may print its own first line; past the cap nothing would ever summarize it.
++        boolean first = false;
 +        if (group == null) {
 +            group = new Group(e);
 +            if (this.groups.size() < MAX_GROUPS) {
 +                this.groups.put(key, group);
++                first = true;
 +            }
 +        } else {
 +            group.pendingCount++;
@@ -696,10 +698,10 @@ index 0000000000000000000000000000000000000000..53590d4195c1256cc14d22407f24fc1f
 +}
 diff --git a/src/test/java/com/swag617/spaper/data/IoGroupsTest.java b/src/test/java/com/swag617/spaper/data/IoGroupsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b91a7124fb97e34b9f713e0c80af20ad315d550
+index 0000000000000000000000000000000000000000..3d5530d8a77c80d96a065685bbd76e614ab8fffa
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/data/IoGroupsTest.java
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,84 @@
 +package com.swag617.spaper.data;
 +
 +import java.util.List;
@@ -770,6 +772,18 @@ index 0000000000000000000000000000000000000000..0b91a7124fb97e34b9f713e0c80af20a
 +        groups.record(event(100, 1000 + 11 * 60_000L));
 +        assertTrue(groups.blockedMillisByPlugin(0, 2000).isEmpty());
 +        assertEquals(2, groups.all().get(0).count(), "group totals are kept since startup");
++    }
++
++    @Test
++    void capStopsNewFirstLines() {
++        final IoGroups groups = new IoGroups();
++        for (int i = 0; i < IoGroups.MAX_GROUPS; i++) {
++            groups.record(new IoEvent(IoEvent.Kind.FILE, "f" + i, 30_000_000L, "Spammy", "Spammy.m" + i, 1000));
++        }
++        final IoEvent overCap = new IoEvent(IoEvent.Kind.FILE, "over", 30_000_000L, "Spammy", "Spammy.over", 2000);
++        assertFalse(groups.record(overCap).first(), "a group past the cap is not stored, so it must not print a first line");
++        assertFalse(groups.record(overCap).first(), "and not on every later event either");
++        assertEquals(IoGroups.MAX_GROUPS, groups.all().size());
 +    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/data/IoViewTest.java b/src/test/java/com/swag617/spaper/data/IoViewTest.java

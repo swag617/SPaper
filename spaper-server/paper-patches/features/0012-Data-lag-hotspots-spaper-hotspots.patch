@@ -84,7 +84,7 @@ index 0da8611484e4568fef44b49566906503b5c9ee63..e43a637e1b078b56d533fc3dad541e07
      public boolean changeTrackingEnabled() {
          return SPaperConfig.dataChangeTrackingEnabled;
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index 7e98040d4c51d04108167e08bfbd45f845d72cd8..50dbb1282652050174b1b75ece3a8daeb6129277 100644
+index 7e98040d4c51d04108167e08bfbd45f845d72cd8..9346250af5e13f6a20171312b6a35fa96b240f6c 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 @@ -55,8 +55,8 @@ public final class SPaperCommand extends Command {
@@ -130,7 +130,7 @@ index 7e98040d4c51d04108167e08bfbd45f845d72cd8..50dbb1282652050174b1b75ece3a8dae
 +                sender.sendMessage(text("Lag hotspots are off (data.hotspots.enabled in spaper.yml).", RED));
 +                return true;
 +            }
-+            sendDataLines(sender, com.swag617.spaper.data.HotspotView.render(spots.top(10, 5), data::nearestPlayer));
++            sendDataLines(sender, com.swag617.spaper.data.HotspotView.render(spots.top(10, 5), data::nearestPlayer, spots.anyMinuteRolled()));
 +            return true;
 +        }
 +
@@ -138,7 +138,7 @@ index 7e98040d4c51d04108167e08bfbd45f845d72cd8..50dbb1282652050174b1b75ece3a8dae
              if (!testPermission(sender, BASE_PERM + ".changes")) {
                  return true;
 diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
-index 5a875c678d753a2b96948af1db80d59469b43474..228afebdde5425136b5320b179848e5fdef4f3ac 100644
+index 27b4a63c3b96c0b367f878357436c2ccb97b3b78..819d0db43af5484d64d3871d37f84bd6e9755af1 100644
 --- a/src/main/java/com/swag617/spaper/data/Data.java
 +++ b/src/main/java/com/swag617/spaper/data/Data.java
 @@ -55,6 +55,7 @@ public final class Data {
@@ -274,7 +274,7 @@ index 5a875c678d753a2b96948af1db80d59469b43474..228afebdde5425136b5320b179848e5f
 +
      // ---- change tracking (data thread) ----
  
-     private void recordBoot(final long t, final String server, final List<DataHost.PluginJar> jars, final List<Path> configs) {
+     /** {@code /spaper changes} and the regression check look back this far; boots.jsonl keeps the same span. */
 diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
 index b009157ddf1e74567ff1207f37665a4835a5449b..bef1a7d4cab24fa7b4b8965f25a4e41da1b3ad0e 100644
 --- a/src/main/java/com/swag617/spaper/data/DataHost.java
@@ -295,10 +295,10 @@ index b009157ddf1e74567ff1207f37665a4835a5449b..bef1a7d4cab24fa7b4b8965f25a4e41d
  
 diff --git a/src/main/java/com/swag617/spaper/data/HotspotSampler.java b/src/main/java/com/swag617/spaper/data/HotspotSampler.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1671f17be898ef148bc9cac35e3dbc7e0eeea9a0
+index 0000000000000000000000000000000000000000..65bd5859a2a1132151083f49a436c59d8273c17e
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/data/HotspotSampler.java
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,147 @@
 +package com.swag617.spaper.data;
 +
 +import java.util.ArrayDeque;
@@ -411,6 +411,13 @@ index 0000000000000000000000000000000000000000..1671f17be898ef148bc9cac35e3dbc7e
 +        this.currentSampledTicks = 0L;
 +    }
 +
++    /** True once a minute has been rolled (an empty list then means nothing ticked, not "still sampling"). */
++    public boolean anyMinuteRolled() {
++        synchronized (this.minutes) {
++            return !this.minutes.isEmpty();
++        }
++    }
++
 +    /** The {@code n} costliest chunks over the last {@code minutes} rolled minutes. */
 +    public List<Line> top(final int n, final int minutes) {
 +        final Map<ChunkKey, ChunkAcc> merged = new HashMap<>();
@@ -441,10 +448,10 @@ index 0000000000000000000000000000000000000000..1671f17be898ef148bc9cac35e3dbc7e
 +}
 diff --git a/src/main/java/com/swag617/spaper/data/HotspotView.java b/src/main/java/com/swag617/spaper/data/HotspotView.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b4e1b74b4af231b0601b19133549fb694162ee70
+index 0000000000000000000000000000000000000000..1b9e0661150e2d90941ffe6e57887ca253e393c3
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/data/HotspotView.java
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,51 @@
 +package com.swag617.spaper.data;
 +
 +import java.util.ArrayList;
@@ -465,9 +472,15 @@ index 0000000000000000000000000000000000000000..b4e1b74b4af231b0601b19133549fb69
 +        return line.world() + " (" + line.blockX() + ", " + line.blockZ() + ")";
 +    }
 +
-+    public static List<String> render(final List<HotspotSampler.Line> lines, final Function<HotspotSampler.Line, Optional<String>> nearestPlayer) {
++    public static List<String> render(final List<HotspotSampler.Line> lines, final Function<HotspotSampler.Line, Optional<String>> nearestPlayer, final boolean minuteRolled) {
 +        final List<String> out = new ArrayList<>();
 +        out.add("Lag hotspots, last 5 minutes (chunk centre, estimated ms per tick from entity and block entity ticks)");
++        if (lines.isEmpty()) {
++            out.add(minuteRolled
++                ? " No entity or block entity ticked in the last 5 minutes."
++                : " No hotspots measured yet (the first minute is still being sampled).");
++            return out;
++        }
 +        out.addAll(rows(lines, nearestPlayer));
 +        return out;
 +    }
@@ -476,7 +489,7 @@ index 0000000000000000000000000000000000000000..b4e1b74b4af231b0601b19133549fb69
 +    public static List<String> rows(final List<HotspotSampler.Line> lines, final Function<HotspotSampler.Line, Optional<String>> nearestPlayer) {
 +        final List<String> out = new ArrayList<>();
 +        if (lines.isEmpty()) {
-+            out.add(" No hotspots measured yet (the first minute is still being sampled).");
++            out.add(" No entity or block entity ticks were measured in this window.");
 +            return out;
 +        }
 +        for (final HotspotSampler.Line line : lines) {
@@ -506,10 +519,10 @@ index 15dc87428f29bd2aba76565a60bf4b1b1fc18380..0da9c0f0b75198135361b953eb9558b2
      @Override public java.util.List<java.nio.file.Path> configFiles() { return java.util.List.of(); }
 diff --git a/src/test/java/com/swag617/spaper/data/HotspotSamplerTest.java b/src/test/java/com/swag617/spaper/data/HotspotSamplerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6469427e37569cee1b6be94fe7d4da4b5668ac2f
+index 0000000000000000000000000000000000000000..06a2fa688ec3638faae33bd196a13ebf3a3d3fe7
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/data/HotspotSamplerTest.java
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,127 @@
 +package com.swag617.spaper.data;
 +
 +import java.util.List;
@@ -628,13 +641,21 @@ index 0000000000000000000000000000000000000000..6469427e37569cee1b6be94fe7d4da4b
 +        twoSampledTicks(sampler);
 +        assertTrue(sampler.top(10, 5).isEmpty());
 +    }
++
++    @Test
++    void reportsWhetherAMinuteHasRolled() {
++        final HotspotSampler sampler = new HotspotSampler(20);
++        org.junit.jupiter.api.Assertions.assertFalse(sampler.anyMinuteRolled());
++        sampler.rollMinute();
++        assertTrue(sampler.anyMinuteRolled());
++    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/data/HotspotViewTest.java b/src/test/java/com/swag617/spaper/data/HotspotViewTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a09aa67d2d524ba64559fa6156c6a2a83aa2f18e
+index 0000000000000000000000000000000000000000..de3e5e638f4d2f555adb28d893231eebc50a4aa7
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/data/HotspotViewTest.java
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,38 @@
 +package com.swag617.spaper.data;
 +
 +import java.util.List;
@@ -651,16 +672,25 @@ index 0000000000000000000000000000000000000000..a09aa67d2d524ba64559fa6156c6a2a8
 +
 +    @Test
 +    void nearestPlayerShown() {
-+        final String with = String.join("\n", HotspotView.render(List.of(LINE), l -> Optional.of("Steve")));
++        final String with = String.join("\n", HotspotView.render(List.of(LINE), l -> Optional.of("Steve"), true));
 +        assertTrue(with.contains("near Steve"), with);
 +        assertTrue(with.contains("world (8, 8)") && with.contains("4.10 ms") && with.contains("410 villager") && with.contains("12 hopper"), with);
-+        final String without = String.join("\n", HotspotView.render(List.of(LINE), l -> Optional.empty()));
++        final String without = String.join("\n", HotspotView.render(List.of(LINE), l -> Optional.empty(), true));
 +        assertFalse(without.contains("near"), without);
 +    }
 +
 +    @Test
 +    void emptyAndLabel() {
-+        assertTrue(HotspotView.render(List.of(), l -> Optional.empty()).stream().anyMatch(s -> s.contains("No hotspots")));
++        assertTrue(HotspotView.render(List.of(), l -> Optional.empty(), false).stream().anyMatch(s -> s.contains("No hotspots")));
 +        assertEquals("world (8, 8)", HotspotView.label(LINE));
++    }
++
++    @Test
++    void emptyAfterTheFirstMinuteSaysNothingTicked() {
++        final String early = String.join("\n", HotspotView.render(List.of(), l -> Optional.empty(), false));
++        assertTrue(early.contains("first minute"), early);
++        final String later = String.join("\n", HotspotView.render(List.of(), l -> Optional.empty(), true));
++        assertFalse(later.contains("first minute"), later);
++        assertTrue(later.contains("No entity or block entity ticked"), later);
 +    }
 +}
