@@ -23,6 +23,9 @@ than a fork with hundreds of patches.
 - [ ] Milestone 5: Minecraft 26.3 branch
 - [x] Stage 1: Diagnostics (exception grouping, plain-English plugin blame, boot report card;
       see [Diagnostics](#diagnostics))
+- [x] Stage 2: Data (health history, per-plugin tick cost, incident reports with a flight
+      recording, main-thread I/O detection, a "what changed?" timeline, lag hotspots;
+      see [Data](#data))
 
 SPaper is maintained as parallel version branches rather than one moving line: `main` is the
 frozen 1.21.11 baseline, and each newer Minecraft version gets its own `<version>-rebase` branch
@@ -118,6 +121,103 @@ diagnostics:
     enabled: true
   boot-report:
     enabled: true
+```
+
+## Data
+
+SPaper keeps a record of how the server has been running, so "it was laggy last night" has an
+answer. Everything stays in `spaper-data/` next to the server jar, as plain text apart from the
+flight recordings; nothing is sent anywhere and no web page is opened.
+
+- **Health history.** One line per minute (MSPT average, p95 and worst tick, TPS, players,
+  memory, GC, chunks, entities, new error types) in `spaper-data/history/`, kept for 14 days by
+  default. `/spaper history [1h|24h|7d|30d]` draws it as small charts.
+- **What each plugin costs.** Main-thread time spent in each plugin's event handlers, scheduled
+  tasks and commands, as ms per tick. `/spaper plugins [1m|15m|1h]`.
+- **Incident reports.** When the server lags (sustained high MSPT, a single long tick, a
+  freeze, or a crash) SPaper writes `spaper-data/incidents/<time>/report.txt` with a summary, a
+  likely cause in plain English, which plugins got more expensive, the health minutes around
+  it, errors that happened during it, and a follow-up 15 minutes later. `/spaper incidents`
+  lists them.
+- **Flight recorder.** A low-overhead Java Flight Recorder session keeps the last few minutes
+  in memory. When an incident happens, that window is saved as `recording.jfr` next to the
+  report, and the report gets a short profile summary (which plugins and methods the main
+  thread was busy in). Open the file in JDK Mission Control or IntelliJ IDEA for the full
+  picture.
+- **Main-thread I/O.** A plugin that makes a network call or reads a file on the main thread
+  freezes the server while it waits. SPaper reports it the first time it happens (which plugin,
+  how long, what it was talking to, where in its code) and summarizes repeats. `/spaper io`.
+  Databases used through native code, such as SQLite, are not detected.
+- **What changed.** At every boot SPaper fingerprints the server version, Java version, plugin
+  jars and config files (fingerprints only, never contents). When MSPT gets clearly worse after
+  a change (25% and at least 3 ms, judged over a day with players online), the console says
+  which change it was. `/spaper changes`.
+- **Lag hotspots.** Once a second, entity and block entity ticks are timed and charged to their
+  chunk. `/spaper hotspots` lists the most expensive chunks of the last 5 minutes, what is in
+  them (for example `410 villager`), and the nearest player.
+
+Commands (op by default): `/spaper history [1h|24h|7d|30d]`, `/spaper plugins [1m|15m|1h]`,
+`/spaper incidents [id]`, `/spaper io`, `/spaper changes`, `/spaper hotspots`.
+
+Files:
+
+```
+spaper-data/
+  history/2026-12-31.jsonl           today's minutes (older days are gzipped)
+  incidents/2026-12-31_14-02-07/
+    report.txt                       summary, likely cause, plugins, health, errors, afterwards
+    recording.jfr                    flight recording of the minutes around it
+  boots.jsonl                        one fingerprint record per boot
+```
+
+Known limits:
+
+- Plugin cost counts main-thread work only (event handlers, scheduled tasks, commands). Work a
+  plugin does on its own threads is not included.
+- Main-thread I/O detection relies on Java Flight Recorder events, so databases used through
+  native code (for example SQLite) are not seen.
+- The regression check waits for at least 24 hours and 60 minutes with players online on each
+  side of a change before it says anything.
+- Hotspots cover entity and block entity ticks; chunk loading, redstone and plugin work are not
+  charged to chunks.
+
+Measured cost (switched on and off in 20-second blocks inside one boot, 12 rounds each):
+
+- History, plugin cost, change tracking and hotspots together: about 3 microseconds per tick on
+  an 81-plugin test copy with no players (about 40 ns per plugin handler call). That is under
+  0.01% of the 50 ms tick budget.
+- Flight recorder: about +1% average MSPT, on both the 81-plugin copy and a copy with 1,000
+  villagers in one chunk (inside measurement error; the 95% range tops out under 4%).
+- Hotspots: no measurable change with 1,000 villagers in one chunk.
+
+Every part can be switched off in `spaper.yml`:
+
+```yaml
+data:
+  history:
+    enabled: true
+    retention-days: 14
+  plugin-cost:
+    enabled: true
+  incidents:
+    enabled: true
+    sustained-mspt: 50
+    sustained-seconds: 10
+    spike-ms: 1000
+    freeze-seconds: 10
+    max-per-day: 20
+  flight-recorder:
+    enabled: true
+    window-minutes: 5
+    max-disk-mb: 500
+  main-thread-io:
+    enabled: true
+    threshold-ms: 20
+  change-tracking:
+    enabled: true
+  hotspots:
+    enabled: true
+    sample-every-ticks: 20
 ```
 
 ## Publishing locally (for use in external plugin projects)
