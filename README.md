@@ -325,11 +325,10 @@ both without a restart. It never restarts the server itself.
 - **Staging.** The new jar takes the filename you launched, so your start script doesn't change,
   and the current jar is kept in `spaper-data/updates/previous/`. On Linux and macOS the jar is
   replaced straight away (the running server keeps the copy it opened). On Windows the running
-  jar is locked, so SPaper puts the new jar next to it, and a small hidden helper swaps it in as
-  soon as the server exits and writes the result to `spaper-data/updates/apply-result.txt`. A
-  restart script that starts java again with no pause (a loop, or Spigot's `/restart`) can beat
-  the helper; SPaper then says so at the next startup and tries again at the next stop. A pause of
-  a few seconds before relaunching avoids it.
+  jar is locked, so SPaper puts the new jar next to it and starts a small hidden helper that
+  waits for the server to exit, swaps the new jar in about 2 ms later, and writes the result to
+  `spaper-data/updates/apply-result.txt`. If something starts java again before the swap, SPaper
+  says so at the next startup and tries again at the next stop.
 - **After the restart.** SPaper compares the new boot report with the one from before the update.
   If a plugin that came up before now fails to load or enable, it names the plugin, stages the
   previous build for the next restart, and holds the new one. With `roll-back-on-new-failures:
@@ -359,9 +358,10 @@ Commands (op by default):
 
 What it did on real servers (copies):
 
-- On a 1.21.11 test server, download mode staged build 903 over build 901. The Windows helper
-  replaced the jar about a second after the server stopped. A test plugin that failed only on
-  903 triggered the automatic rollback, and the next restart was back on 901, with 903 held.
+- On a 1.21.11 test server, download mode staged build 903 over build 901. A test plugin that
+  failed to load only on 903 triggered the automatic rollback, and the next restart was back on
+  901, with 903 held. In a restart loop that starts java again with no pause, the Windows helper
+  swapped the jar on 8 of 8 restarts.
 - On an 84-plugin 26.2 server, the same checks staged build 903 about 3 seconds after the
   download started, and the boot report was the same as before.
 - On an 82-plugin 1.21.11 server, pausing a sync or an async task stopped its runs while every other
@@ -376,6 +376,8 @@ Known limits:
   number) is left alone.
 - The check after a restart runs once the server has started. If a new build doesn't start at
   all, copy the jar in `spaper-data/updates/previous/` back over your server jar.
+- On Windows, while an install or rollback is staged, the hidden helper waits in the background
+  (about 80 MB of memory). `/spaper update cancel` ends it.
 - A paused task's plugin may be waiting on work the task does. Resume it, or restart, when you're
   done investigating.
 

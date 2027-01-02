@@ -5,7 +5,7 @@ Subject: [PATCH] Operations: download, verify and stage updates
 
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e21143c24064b 100644
+index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..bd67b7a1e9d18403f55830335417bbc3a6c98b59 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -2,16 +2,27 @@ package com.swag617.spaper;
@@ -59,7 +59,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
  import java.util.function.Consumer;
  import net.kyori.adventure.text.Component;
  import net.kyori.adventure.text.format.NamedTextColor;
-@@ -61,6 +79,12 @@ public final class SPaperOps {
+@@ -61,6 +79,11 @@ public final class SPaperOps {
      private static volatile int announcedBuild;
      private static volatile boolean newerLineAnnounced;
      private static volatile boolean warned;
@@ -68,11 +68,10 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
 +    private static volatile @Nullable String lastHold;
 +    private static volatile @Nullable Path pendingSource;
 +    private static volatile @Nullable Path pendingTarget;
-+    private static volatile boolean hookRegistered;
  
      private SPaperOps() {
      }
-@@ -73,6 +97,16 @@ public final class SPaperOps {
+@@ -73,6 +96,16 @@ public final class SPaperOps {
                  jars.add(new PluginJar(plugin.getName(), plugin.getPluginMeta().getVersion(), CompatScanner.resolveJarFile(plugin)));
              }
              plugins = List.copyOf(jars);
@@ -89,7 +88,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
              if (offReason().isPresent()) {
                  return;
              }
-@@ -82,7 +116,7 @@ public final class SPaperOps {
+@@ -82,7 +115,7 @@ public final class SPaperOps {
                  return t;
              });
              thread = executor;
@@ -98,7 +97,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
          } catch (final RuntimeException | LinkageError e) {
              LOG.warn("Update checks failed to start", e);
          }
-@@ -105,7 +139,7 @@ public final class SPaperOps {
+@@ -105,7 +138,7 @@ public final class SPaperOps {
              reply.accept("Update checks haven't started yet; try again once startup is complete.");
              return;
          }
@@ -107,7 +106,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
      }
  
      public static List<String> statusLines() {
-@@ -119,33 +153,325 @@ public final class SPaperOps {
+@@ -119,33 +152,323 @@ public final class SPaperOps {
  
      private static UpdateStatus status() {
          return new UpdateStatus(running().orElse(McVersion.parse("1.0").orElseThrow()), build(), mode(), offReason(), last,
@@ -194,8 +193,9 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
 +                say(reply, "Couldn't cancel: " + e.getMessage());
 +            }
 +        });
-+    }
-+
+     }
+ 
+-    private static void check(final boolean manual, final Consumer<String> reply) {
 +    /** Puts the running build's jar back under the launched name (or disarms the pending Windows install). */
 +    private static void putBack(final UpdateState state, final @Nullable Path runningJar) throws IOException {
 +        final @Nullable Path launch = state.launchJar();
@@ -235,16 +235,15 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
 +        }
 +        lastHold = status;
 +        Replies.tell(reply, line, logged);
-     }
- 
--    private static void check(final boolean manual, final Consumer<String> reply) {
++    }
++
 +    /** Download, verify, trial-patch, gate and stage {@code update} for the next restart. Update thread only. */
 +    private static void stage(final SPaperRelease update, final boolean explicit, final Consumer<String> reply) {
-         final Optional<McVersion> running = running();
-         final OptionalInt build = build();
-         if (running.isEmpty() || build.isEmpty()) {
-             return;
-         }
++        final Optional<McVersion> running = running();
++        final OptionalInt build = build();
++        if (running.isEmpty() || build.isEmpty()) {
++            return;
++        }
 +        final Path updates = updatesDir();
 +        final UpdateState state = UpdateState.load(stateFile());
 +        if (state.stagedBuild() == update.build()) {
@@ -257,12 +256,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
 +            return;
 +        }
 +        final String mc = running.get().toString();
-         try {
--            final HttpClient client = HttpClient.newBuilder()
--                .connectTimeout(Duration.ofSeconds(10))
--                .followRedirects(HttpClient.Redirect.NORMAL)
--                .build();
--            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), client,
++        try {
 +            say(reply, "Downloading SPaper build " + update.build() + "...");
 +            final Path jar;
 +            try {
@@ -338,43 +332,41 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
 +        }
 +    }
 +
-+    /** Windows: a shutdown hook starts the helper that installs {@code source} once this process has exited. */
++    /**
++     * Windows: puts the new jar next to the launch jar and starts the helper that swaps it in once this process
++     * exits. The helper starts now, not at shutdown, so it is already waiting when the server stops. Arming again
++     * writes a new token, which retires the helper started before.
++     */
 +    private static synchronized void armShutdownInstall(final Path source, final Path target) throws IOException {
 +        Files.deleteIfExists(updatesDir().resolve("apply-result.txt"));
-+        pendingSource = JarInstall.prepare(source, target);
++        final Path prepared = JarInstall.prepare(source, target);
++        final String token = java.util.UUID.randomUUID().toString();
++        Files.createDirectories(updatesDir());
++        Files.writeString(installToken(), token);
++        pendingSource = prepared;
 +        pendingTarget = target;
-+        if (!hookRegistered) {
-+            hookRegistered = true;
-+            Runtime.getRuntime().addShutdownHook(new Thread(SPaperOps::startInstallHelper, "SPaper Update Install"));
++        try {
++            new ProcessBuilder(JarInstall.windowsHelperCommand(ProcessHandle.current().pid(), prepared, target,
++                updatesDir().resolve("apply-result.txt"), installToken(), token))
++                .redirectErrorStream(true)
++                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
++                .start();
++        } catch (final IOException e) {
++            throw new IOException("couldn't start the install helper (PowerShell): " + e.getMessage(), e);
 +        }
 +    }
 +
 +    private static synchronized void disarmShutdownInstall() throws IOException {
 +        final @Nullable Path target = pendingTarget;
 +        pendingSource = null;
++        Files.deleteIfExists(installToken()); // the waiting helper sees this and quits
 +        if (target != null) {
 +            Files.deleteIfExists(JarInstall.preparedCopy(target));
 +        }
 +    }
 +
-+    private static void startInstallHelper() {
-+        final @Nullable Path source = pendingSource;
-+        final @Nullable Path target = pendingTarget;
-+        if (source == null || target == null) {
-+            return;
-+        }
-+        try {
-+            final Process process = new ProcessBuilder(JarInstall.windowsHelperCommand(ProcessHandle.current().pid(), source, target,
-+                updatesDir().resolve("apply-result.txt")))
-+                .redirectErrorStream(true)
-+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-+                .start();
-+            process.waitFor(10, TimeUnit.SECONDS);
-+        } catch (final IOException | RuntimeException e) {
-+            System.err.println("[SPaper] Couldn't start the update install helper: " + e);
-+        } catch (final InterruptedException e) {
-+            Thread.currentThread().interrupt();
-+        }
++    private static Path installToken() {
++        return updatesDir().resolve("install-token.txt");
 +    }
 +
 +    private static void clean(final Path dir, final @Nullable Path keep) throws IOException {
@@ -415,12 +407,17 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
 +
 +    /** {@code forDownload}: part of /spaper update download, so no "run /spaper update download" hint. */
 +    private static void check(final boolean manual, final boolean forDownload, final Consumer<String> reply) {
-+        final Optional<McVersion> running = running();
-+        final OptionalInt build = build();
-+        if (running.isEmpty() || build.isEmpty()) {
-+            return;
-+        }
-+        try {
+         final Optional<McVersion> running = running();
+         final OptionalInt build = build();
+         if (running.isEmpty() || build.isEmpty()) {
+             return;
+         }
+         try {
+-            final HttpClient client = HttpClient.newBuilder()
+-                .connectTimeout(Duration.ofSeconds(10))
+-                .followRedirects(HttpClient.Redirect.NORMAL)
+-                .build();
+-            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), client,
 +            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), httpClient(),
                  "SPaper/" + running.get() + "-" + build.getAsInt()).fetch();
              final UpdateChoice choice = UpdateChoice.pick(releases, running.get(), build.getAsInt());
@@ -443,7 +440,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e2114
              }
              final @Nullable SPaperRelease newer = choice.newerLine();
              if (newer != null && !newerLineAnnounced) {
-@@ -153,16 +479,20 @@ public final class SPaperOps {
+@@ -153,16 +476,20 @@ public final class SPaperOps {
                  UpdateMessages.newerLine(newer).forEach(LOG::info);
                  LOG.info(UpdateMessages.targetSummary(newer.minecraft(), targetScan(running.get(), newer.minecraft())));
              }
@@ -629,10 +626,10 @@ index 0000000000000000000000000000000000000000..b45386fb1ca5b6be02e0335cbc2eed38
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/JarInstall.java b/src/main/java/com/swag617/spaper/ops/JarInstall.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..90c854907c1ecf5620ec1ddea5f729a3eb069c02
+index 0000000000000000000000000000000000000000..425a0fa46d1353a440812b1dd27dc2ca0c4a24b7
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/JarInstall.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,170 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
@@ -701,36 +698,102 @@ index 0000000000000000000000000000000000000000..90c854907c1ecf5620ec1ddea5f729a3
 +        return prepared;
 +    }
 +
-+    /** The command a shutdown hook runs on Windows: a hidden PowerShell that swaps {@code prepared} in once {@code pid} has exited. */
-+    public static List<String> windowsHelperCommand(final long pid, final Path prepared, final Path launchJar, final Path resultFile) {
-+        final String encoded = Base64.getEncoder().encodeToString(windowsHelperScript(pid, prepared, launchJar, resultFile).getBytes(StandardCharsets.UTF_16LE));
++    /**
++     * The command SPaper runs on Windows when it arms an install: a hidden PowerShell that waits for the server
++     * process {@code pid} to exit and then swaps {@code prepared} in. It starts when the install is armed, not at
++     * shutdown, so it is already waiting when the server exits and can beat a restart script that starts java again
++     * at once. {@code tokenFile} must hold {@code token}: arming again or cancelling changes or deletes it, and a
++     * superseded helper quits without touching anything.
++     */
++    public static List<String> windowsHelperCommand(final long pid, final Path prepared, final Path launchJar, final Path resultFile,
++                                                    final Path tokenFile, final String token) {
++        return windowsHelperCommand(pid, prepared, launchJar, resultFile, tokenFile, token, true);
++    }
++
++    /** {@code compiled} false skips the compiled swap and uses the PowerShell fallback (for tests). */
++    static List<String> windowsHelperCommand(final long pid, final Path prepared, final Path launchJar, final Path resultFile,
++                                             final Path tokenFile, final String token, final boolean compiled) {
++        final String script = windowsHelperScript(pid, prepared, launchJar, resultFile, tokenFile, token, compiled);
++        final String encoded = Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE));
 +        return List.of("powershell", "-NoProfile", "-NonInteractive", "-Command",
 +            "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','" + encoded + "'");
 +    }
 +
 +    /**
-+     * File.Replace swaps the file in without deleting the launch jar first (Windows PowerShell 5.1's Move-Item -Force
-+     * deletes, then renames). [NullString]::Value passes a real null for "no backup"; a plain $null would be "".
++     * The wait and swap, compiled (Add-Type) before the wait starts: it swaps about 2 ms after the server exits,
++     * where interpreted PowerShell takes 20 to 40 ms, long enough for a restart loop's java to open the jar first.
++     * MoveFileEx with MOVEFILE_REPLACE_EXISTING renames the new jar over the launch jar in one step: the name never
++     * goes missing (no delete first) and is never locked for long (File.Replace holds it for about 10 ms while it
++     * copies attributes, and a java started in that window fails with "Unable to access jarfile"). A failed try is
++     * written at once, so a server started again meanwhile can say why it's still on the old build.
 +     */
-+    static String windowsHelperScript(final long pid, final Path prepared, final Path launchJar, final Path resultFile) {
++    private static final String SWAP_SOURCE = String.join("\n",
++        "using System; using System.ComponentModel; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Threading;",
++        "public static class SPaperSwap {",
++        "    [DllImport(\"kernel32.dll\", SetLastError = true, CharSet = CharSet.Unicode)]",
++        "    static extern bool MoveFileEx(string existing, string replacement, int flags);",
++        "    static bool Current(string tokenFile, string token) { try { return File.ReadAllText(tokenFile).Trim() == token; } catch { return false; } }",
++        "    static bool InUse(string path) {",
++        "        try { using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None)) { } return false; }",
++        "        catch (IOException e) { return (Marshal.GetHRForException(e) & 0xFFFF) == 32; } catch { return false; }",
++        "    }",
++        "    public static void Run(int pid, string prepared, string target, string result, string tokenFile, string token) {",
++        "        Process server = null;",
++        "        try { server = Process.GetProcessById(pid); } catch { }",
++        "        if (server != null) { while (!server.WaitForExit(5000)) { if (!Current(tokenFile, token)) return; } }",
++        "        Stopwatch clock = Stopwatch.StartNew();",
++        "        while (true) {",
++        "            if (!Current(tokenFile, token)) return;",
++        "            if (MoveFileEx(prepared, target, 1)) { File.WriteAllText(result, \"ok\"); return; }",
++        "            int error = Marshal.GetLastWin32Error();",
++        "            if (clock.ElapsedMilliseconds < 50) { // quick tries: a scanner's brief open also blocks a rename",
++        "                long until = clock.ElapsedTicks + Stopwatch.Frequency / 1000;",
++        "                while (clock.ElapsedTicks < until) Thread.Yield(); // Sleep(1) can take 15 ms",
++        "                continue;",
++        "            }",
++        "            if (error == 5 && InUse(target)) error = 32; // renaming over an open file is \"access denied\"",
++        "            try { File.WriteAllText(result, \"failed: \" + new Win32Exception(error).Message); } catch { }",
++        "            if (clock.ElapsedMilliseconds > 10000) return;",
++        "            Thread.Sleep(250);",
++        "        }",
++        "    }",
++        "}");
++
++    /**
++     * Runs the compiled swap; if Add-Type isn't allowed (constrained language mode, no compiler), does the same in
++     * PowerShell, slower, with File.Replace (no delete first either). [NullString]::Value passes a real null for
++     * "no backup"; a plain $null would be "".
++     */
++    static String windowsHelperScript(final long pid, final Path prepared, final Path launchJar, final Path resultFile,
++                                      final Path tokenFile, final String token, final boolean compiled) {
 +        return String.join("\n",
 +            "$result = " + quote(resultFile.toString()),
 +            "$new = " + quote(prepared.toString()),
 +            "$target = " + quote(launchJar.toString()),
-+            "Wait-Process -Id " + pid + " -Timeout 600 -ErrorAction SilentlyContinue",
++            "$tokenFile = " + quote(tokenFile.toString()),
++            "$token = " + quote(token),
++            "$compiled = $false",
++            compiled ? "try { Add-Type -TypeDefinition " + quote(SWAP_SOURCE) + " -ErrorAction Stop; $compiled = $true } catch { }" : "",
++            "if ($compiled) { [SPaperSwap]::Run(" + pid + ", $new, $target, $result, $tokenFile, $token); exit }",
++            "function Test-Current { try { return [System.IO.File]::ReadAllText($tokenFile).Trim() -eq $token } catch { return $false } }",
++            "$server = $null",
++            "try { $server = [System.Diagnostics.Process]::GetProcessById(" + pid + ") } catch { }",
++            "if ($server -ne $null) { while (-not $server.WaitForExit(5000)) { if (-not (Test-Current)) { exit } } }",
 +            "$ok = $false",
-+            "$err = ''",
-+            "for ($i = 0; $i -lt 20 -and -not $ok; $i++) {",
++            "for ($i = 0; $i -lt 40 -and -not $ok; $i++) {",
++            "  if (-not (Test-Current)) { exit }",
 +            "  try {",
-+            "    if (Test-Path -LiteralPath $target) { [System.IO.File]::Replace($new, $target, [NullString]::Value) }",
-+            "    else { Move-Item -LiteralPath $new -Destination $target -ErrorAction Stop }",
++            "    if ([System.IO.File]::Exists($target)) { [System.IO.File]::Replace($new, $target, [NullString]::Value) }",
++            "    else { [System.IO.File]::Move($new, $target) }",
 +            "    $ok = $true",
 +            "  } catch {",
 +            "    $err = $_.Exception.Message",
-+            "    Start-Sleep -Milliseconds 500",
++            "    if ($_.Exception.InnerException -ne $null) { $err = $_.Exception.InnerException.Message }",
++            "    Set-Content -LiteralPath $result -Value ('failed: ' + $err)",
++            "    Start-Sleep -Milliseconds 250",
 +            "  }",
 +            "}",
-+            "if ($ok) { Set-Content -LiteralPath $result -Value 'ok' } else { Set-Content -LiteralPath $result -Value ('failed: ' + $err) }");
++            "if ($ok) { Set-Content -LiteralPath $result -Value 'ok' }");
 +    }
 +
 +    private static String quote(final String value) {
@@ -1395,13 +1458,15 @@ index 0000000000000000000000000000000000000000..dea533d04c296b166a499bbf4480c249
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/JarInstallTest.java b/src/test/java/com/swag617/spaper/ops/JarInstallTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bc7cc6c0d28343ffcb1f6e635d2bde0572259230
+index 0000000000000000000000000000000000000000..b6f6e9d39adb980b134bd32f7faecdef8a8bbac5
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/JarInstallTest.java
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,245 @@
 +package com.swag617.spaper.ops;
 +
++import java.io.FileInputStream;
 +import java.io.IOException;
++import java.io.InputStream;
 +import java.nio.charset.StandardCharsets;
 +import java.nio.file.Files;
 +import java.nio.file.Path;
@@ -1410,6 +1475,8 @@ index 0000000000000000000000000000000000000000..bc7cc6c0d28343ffcb1f6e635d2bde05
 +import java.util.Optional;
 +import java.util.stream.Stream;
 +import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledOnOs;
++import org.junit.jupiter.api.condition.OS;
 +import org.junit.jupiter.api.io.TempDir;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1456,14 +1523,15 @@ index 0000000000000000000000000000000000000000..bc7cc6c0d28343ffcb1f6e635d2bde05
 +        final Path base = Path.of("C:\\Minecraft Servers\\O'Brien");
 +        final Path launch = base.resolve("spaper.jar");
 +        final Path prepared = JarInstall.preparedCopy(launch);
-+        final List<String> cmd = JarInstall.windowsHelperCommand(4242L, prepared, launch, base.resolve("apply-result.txt"));
++        final List<String> cmd = JarInstall.windowsHelperCommand(4242L, prepared, launch, base.resolve("apply-result.txt"),
++            base.resolve("install-token.txt"), "t-1");
 +        assertEquals("powershell", cmd.get(0));
 +        assertTrue(String.join(" ", cmd).contains("-WindowStyle Hidden"), String.join(" ", cmd));
 +        final String script = script(cmd);
 +        assertTrue(script.contains(psQuoted(launch)), script);
 +        assertTrue(script.contains(psQuoted(prepared)), script);
 +        assertTrue(script.contains("O''Brien"), script);
-+        assertTrue(script.contains("-Id 4242"), script);
++        assertTrue(script.contains("GetProcessById(4242)"), script);
 +    }
 +
 +    @Test
@@ -1474,10 +1542,169 @@ index 0000000000000000000000000000000000000000..bc7cc6c0d28343ffcb1f6e635d2bde05
 +        assertEquals(this.dir.resolve(".spaper.jar.spaper-staged"), prepared);
 +        assertEquals("new", Files.readString(prepared));
 +        assertEquals("old", Files.readString(launch));
-+        final String script = script(JarInstall.windowsHelperCommand(1L, prepared, launch, this.dir.resolve("apply-result.txt")));
++        final String script = script(JarInstall.windowsHelperCommand(1L, prepared, launch, this.dir.resolve("apply-result.txt"),
++            this.dir.resolve("install-token.txt"), "t-1"));
 +        assertFalse(script.contains("Copy-Item"), script); // nothing slow left for after the server exits
 +        assertTrue(script.contains("[System.IO.File]::Replace("), script); // never deletes the launch jar first
 +        assertTrue(script.contains("[NullString]::Value"), script);
++        assertFalse(script.contains("-Timeout"), script); // started when the install is armed, it may wait for days
++    }
++
++    // The helper itself, run for real. Windows only: it is a PowerShell script.
++
++    private static Process sleeper(final int seconds) throws IOException {
++        return new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds " + seconds)
++            .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
++    }
++
++    private static void startHelper(final long pid, final Path prepared, final Path launch, final Path result, final Path tokenFile,
++                                    final String token) throws IOException {
++        new ProcessBuilder(JarInstall.windowsHelperCommand(pid, prepared, launch, result, tokenFile, token))
++            .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
++    }
++
++    private static String awaitResult(final Path result, final String prefix) throws Exception {
++        final long end = System.nanoTime() + 30_000_000_000L;
++        while (System.nanoTime() < end) {
++            try {
++                final String text = Files.readString(result, StandardCharsets.ISO_8859_1).trim();
++                if (text.startsWith(prefix)) {
++                    return text;
++                }
++            } catch (final IOException e) {
++                // not written yet, or being written
++            }
++            Thread.sleep(100);
++        }
++        throw new AssertionError("no '" + prefix + "' result in 30 s; last: "
++            + (Files.exists(result) ? Files.readString(result, StandardCharsets.ISO_8859_1) : "(none)"));
++    }
++
++    @Test
++    @EnabledOnOs(OS.WINDOWS)
++    void helperWaitsThenSwapsOnceTheServerExits() throws Exception {
++        final Path launch = Files.writeString(this.dir.resolve("server.jar"), "old");
++        final Path prepared = JarInstall.prepare(Files.writeString(this.dir.resolve("new.jar"), "new"), launch);
++        final Path tokenFile = Files.writeString(this.dir.resolve("install-token.txt"), "t-1");
++        final Path result = this.dir.resolve("apply-result.txt");
++        final Process server = sleeper(6);
++        startHelper(server.pid(), prepared, launch, result, tokenFile, "t-1");
++        Thread.sleep(3000);
++        assertEquals("old", Files.readString(launch)); // still waiting for the server
++        assertTrue(server.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
++        assertEquals("ok", awaitResult(result, "ok"));
++        assertEquals("new", Files.readString(launch));
++        assertFalse(Files.exists(prepared));
++    }
++
++    /** A restart script that starts java again at once opens the jar within a few tens of ms; the swap has to beat that. */
++    @Test
++    @EnabledOnOs(OS.WINDOWS)
++    void helperSwapsWithinMillisecondsOfTheExit() throws Exception {
++        final Path launch = Files.writeString(this.dir.resolve("server.jar"), "old");
++        final Path prepared = JarInstall.prepare(Files.writeString(this.dir.resolve("new.jar"), "brand-new"), launch);
++        final Path tokenFile = Files.writeString(this.dir.resolve("install-token.txt"), "t-1");
++        final Process server = sleeper(8); // time for the helper to start and compile before the server exits
++        startHelper(server.pid(), prepared, launch, this.dir.resolve("apply-result.txt"), tokenFile, "t-1");
++        assertTrue(server.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
++        final long exited = System.nanoTime();
++        long swapped = 0;
++        while (System.nanoTime() - exited < 5_000_000_000L) {
++            try {
++                if (Files.size(launch) == "brand-new".length()) {
++                    swapped = System.nanoTime();
++                    break;
++                }
++            } catch (final IOException e) {
++                // mid-swap
++            }
++            final long gap = System.nanoTime() + 100_000L; // don't hold the file so often that the rename can't get in
++            while (System.nanoTime() < gap) {
++                Thread.onSpinWait();
++            }
++        }
++        assertTrue(swapped != 0, "not swapped within 5 s");
++        final long ms = (swapped - exited) / 1_000_000;
++        assertTrue(ms < 8, "swapped " + ms + " ms after the exit");
++    }
++
++    /** A restart loop's java can start at any moment of the swap: the jar must never be missing or locked while it happens. */
++    @Test
++    @EnabledOnOs(OS.WINDOWS)
++    void jarStaysOpenableDuringTheSwap() throws Exception {
++        final byte[] jar = new byte[32 * 1024 * 1024]; // jar-sized, as the real swap
++        final Path launch = Files.write(this.dir.resolve("server.jar"), jar);
++        jar[0] = 1;
++        final Path prepared = JarInstall.prepare(Files.write(this.dir.resolve("new.jar"), jar), launch);
++        final Path tokenFile = Files.writeString(this.dir.resolve("install-token.txt"), "t-1");
++        final Process server = sleeper(8);
++        startHelper(server.pid(), prepared, launch, this.dir.resolve("apply-result.txt"), tokenFile, "t-1");
++        assertTrue(server.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
++        int failed = 0;
++        boolean swapped = false;
++        final long end = System.nanoTime() + 5_000_000_000L;
++        while (!swapped && System.nanoTime() < end) {
++            try (InputStream in = new FileInputStream(launch.toFile())) { // opened as java's launcher opens a jar
++                swapped = in.read() == 1;
++            } catch (final IOException e) {
++                failed++;
++            }
++            final long gap = System.nanoTime() + 200_000L;
++            while (System.nanoTime() < gap) {
++                Thread.onSpinWait();
++            }
++        }
++        assertTrue(swapped, "not swapped within 5 s");
++        assertTrue(failed <= 2, failed + " failed opens during the swap");
++    }
++
++    @Test
++    @EnabledOnOs(OS.WINDOWS)
++    void interpretedFallbackAlsoSwaps() throws Exception {
++        final Path launch = Files.writeString(this.dir.resolve("server.jar"), "old");
++        final Path prepared = JarInstall.prepare(Files.writeString(this.dir.resolve("new.jar"), "new"), launch);
++        final Path tokenFile = Files.writeString(this.dir.resolve("install-token.txt"), "t-1");
++        final Path result = this.dir.resolve("apply-result.txt");
++        final Process server = sleeper(4);
++        new ProcessBuilder(JarInstall.windowsHelperCommand(server.pid(), prepared, launch, result, tokenFile, "t-1", false))
++            .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
++        assertTrue(server.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
++        assertEquals("ok", awaitResult(result, "ok"));
++        assertEquals("new", Files.readString(launch));
++    }
++
++    @Test
++    @EnabledOnOs(OS.WINDOWS)
++    void supersededHelperLeavesTheJarAlone() throws Exception {
++        final Path launch = Files.writeString(this.dir.resolve("server.jar"), "old");
++        final Path prepared = JarInstall.prepare(Files.writeString(this.dir.resolve("new.jar"), "new"), launch);
++        final Path tokenFile = Files.writeString(this.dir.resolve("install-token.txt"), "t-2"); // armed again (or cancelled) since
++        final Path result = this.dir.resolve("apply-result.txt");
++        final Process server = sleeper(4);
++        startHelper(server.pid(), prepared, launch, result, tokenFile, "t-1");
++        assertTrue(server.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
++        Thread.sleep(4000);
++        assertEquals("old", Files.readString(launch));
++        assertTrue(Files.exists(prepared));
++        assertFalse(Files.exists(result));
++    }
++
++    @Test
++    @EnabledOnOs(OS.WINDOWS)
++    void helperReportsALockedJarAtOnceAndKeepsTrying() throws Exception {
++        final Path launch = Files.writeString(this.dir.resolve("server.jar"), "old");
++        final Path prepared = JarInstall.prepare(Files.writeString(this.dir.resolve("new.jar"), "new"), launch);
++        final Path tokenFile = Files.writeString(this.dir.resolve("install-token.txt"), "t-1");
++        final Path result = this.dir.resolve("apply-result.txt");
++        final Process server = sleeper(4);
++        startHelper(server.pid(), prepared, launch, result, tokenFile, "t-1");
++        // java.io opens files without delete sharing, as the JVM opens its jar: this is a server started again too soon
++        try (InputStream held = new FileInputStream(launch.toFile())) {
++            assertTrue(server.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
++            assertTrue(awaitResult(result, "failed").contains("being used by another process"));
++        }
++        assertEquals("ok", awaitResult(result, "ok"));
++        assertEquals("new", Files.readString(launch));
 +    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/KnownIssuesGateTest.java b/src/test/java/com/swag617/spaper/ops/KnownIssuesGateTest.java
