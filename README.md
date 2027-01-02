@@ -277,8 +277,8 @@ Known limits:
 
 Measured cost:
 
-- `compatcheck --target` and the stale jar check run off the main thread (about a second for 82
-  plugins; the jar check runs once after startup).
+- `compatcheck --target` and the stale jar check run off the main thread (about 5 seconds for 82
+  plugins right after startup; the jar check runs once after startup).
 - Version shims cost nothing while none is set (a version read takes about 10 ns, as before).
   While at least one shim is set, every version read costs about 1 microsecond, because the
   server has to see who is asking. Plugins normally read the version once, at startup.
