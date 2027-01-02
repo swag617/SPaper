@@ -19,10 +19,10 @@ index e43a637e1b078b56d533fc3dad541e077397074a..669032ae06f0fa2a96f4eb8fcd64df26
 +    }
  }
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 9f0ff80e55fc0172e651eefa9cc7f8bf9fb53d02..ca39c81414ccbde1a1c8afae9a52be6a14a65ec1 100644
+index 7f149c020b0174de03db9b843ffbb1896089c86d..977a41723d8294885e3d224de45982679403e219 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
-@@ -19,6 +19,7 @@ import com.swag617.spaper.ops.ReleaseClient;
+@@ -20,6 +20,7 @@ import com.swag617.spaper.ops.Replies;
  import com.swag617.spaper.ops.SPaperRelease;
  import com.swag617.spaper.ops.TaskCostTracker;
  import com.swag617.spaper.ops.TaskKey;
@@ -30,7 +30,7 @@ index 9f0ff80e55fc0172e651eefa9cc7f8bf9fb53d02..ca39c81414ccbde1a1c8afae9a52be6a
  import com.swag617.spaper.ops.TaskWindow;
  import com.swag617.spaper.ops.TasksView;
  import com.swag617.spaper.ops.UpdateChoice;
-@@ -216,12 +217,73 @@ public final class SPaperOps {
+@@ -217,12 +218,73 @@ public final class SPaperOps {
          }
      }
  
@@ -106,10 +106,10 @@ index 9f0ff80e55fc0172e651eefa9cc7f8bf9fb53d02..ca39c81414ccbde1a1c8afae9a52be6a
      public static boolean replacesPaperUpdateCheck() {
          return true;
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index cb769e2223918387152f95c00a72554f23a979cc..5db2ce9f46fa6a9cf41edff10962edf2f25138a2 100644
+index 11fae7fc1bfbc17d035fe6b415a7e03fab3251d2..2efaf52cc0475c678d36d96e22d8ffcff42da794 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-@@ -541,15 +541,35 @@ public final class SPaperCommand extends Command {
+@@ -543,15 +543,35 @@ public final class SPaperCommand extends Command {
          return true;
      }
  

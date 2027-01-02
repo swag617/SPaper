@@ -5,10 +5,10 @@ Subject: [PATCH] Operations: download, verify and stage updates
 
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18772a63f0 100644
+index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..5f62e814aa9df5f519cbf7ec816fded2e3b40bf7 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
-@@ -2,16 +2,26 @@ package com.swag617.spaper;
+@@ -2,16 +2,27 @@ package com.swag617.spaper;
  
  import com.swag617.spaper.compat.CompatKnownIssues;
  import com.swag617.spaper.compat.CompatScanner;
@@ -25,6 +25,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
 +import com.swag617.spaper.ops.JarInstall;
 +import com.swag617.spaper.ops.KnownIssuesGate;
  import com.swag617.spaper.ops.ReleaseClient;
++import com.swag617.spaper.ops.Replies;
  import com.swag617.spaper.ops.SPaperRelease;
  import com.swag617.spaper.ops.UpdateChoice;
  import com.swag617.spaper.ops.UpdateMessages;
@@ -35,7 +36,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
  import com.swag617.spaper.ops.UpdateStatus;
  import com.swag617.spaper.ops.UpdateStatus.CheckResult;
  import io.papermc.paper.ServerBuildInfo;
-@@ -19,15 +29,22 @@ import java.io.File;
+@@ -19,15 +30,22 @@ import java.io.File;
  import java.io.IOException;
  import java.net.URI;
  import java.net.http.HttpClient;
@@ -58,7 +59,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
  import java.util.function.Consumer;
  import net.kyori.adventure.text.Component;
  import net.kyori.adventure.text.format.NamedTextColor;
-@@ -61,6 +78,12 @@ public final class SPaperOps {
+@@ -61,6 +79,12 @@ public final class SPaperOps {
      private static volatile int announcedBuild;
      private static volatile boolean newerLineAnnounced;
      private static volatile boolean warned;
@@ -71,7 +72,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
  
      private SPaperOps() {
      }
-@@ -73,6 +96,16 @@ public final class SPaperOps {
+@@ -73,6 +97,16 @@ public final class SPaperOps {
                  jars.add(new PluginJar(plugin.getName(), plugin.getPluginMeta().getVersion(), CompatScanner.resolveJarFile(plugin)));
              }
              plugins = List.copyOf(jars);
@@ -88,7 +89,25 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
              if (offReason().isPresent()) {
                  return;
              }
-@@ -119,7 +152,290 @@ public final class SPaperOps {
+@@ -82,7 +116,7 @@ public final class SPaperOps {
+                 return t;
+             });
+             thread = executor;
+-            executor.scheduleWithFixedDelay(() -> check(false, line -> { }), FIRST_CHECK_SECONDS, CHECK_EVERY_HOURS * 3600L, TimeUnit.SECONDS);
++            executor.scheduleWithFixedDelay(() -> check(false, false, line -> { }), FIRST_CHECK_SECONDS, CHECK_EVERY_HOURS * 3600L, TimeUnit.SECONDS);
+         } catch (final RuntimeException | LinkageError e) {
+             LOG.warn("Update checks failed to start", e);
+         }
+@@ -105,7 +139,7 @@ public final class SPaperOps {
+             reply.accept("Update checks haven't started yet; try again once startup is complete.");
+             return;
+         }
+-        executor.execute(() -> check(true, reply));
++        executor.execute(() -> check(true, false, reply));
+     }
+ 
+     public static List<String> statusLines() {
+@@ -119,33 +153,317 @@ public final class SPaperOps {
  
      private static UpdateStatus status() {
          return new UpdateStatus(running().orElse(McVersion.parse("1.0").orElseThrow()), build(), mode(), offReason(), last,
@@ -127,7 +146,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
 +            return;
 +        }
 +        executor.execute(() -> {
-+            check(true, reply);
++            check(true, true, reply);
 +            final @Nullable CheckResult result = last;
 +            final @Nullable UpdateChoice choice = result == null ? null : result.choice();
 +            if (result != null && result.error() != null) {
@@ -204,17 +223,18 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
 +
 +    private static void say(final Consumer<String> reply, final String line) {
 +        LOG.info(line);
-+        reply.accept(line);
++        Replies.tell(reply, line, true);
 +    }
 +
 +    private static void hold(final Consumer<String> reply, final SPaperRelease update, final String reason) {
-+        final String line = "SPaper build " + update.build() + " is held: " + reason + ".";
-+        final String status = "Held: " + line.substring("SPaper ".length());
-+        if (!status.equals(lastHold)) {
++        final String line = UpdateMessages.held(update.build(), reason);
++        final String status = UpdateMessages.heldStatus(update.build(), reason);
++        final boolean logged = !status.equals(lastHold);
++        if (logged) {
 +            LOG.warn(line); // once per boot per reason; /spaper update keeps showing it
 +        }
 +        lastHold = status;
-+        reply.accept(line);
++        Replies.tell(reply, line, logged);
 +    }
 +
 +    /** Download, verify, trial-patch, gate and stage {@code update} for the next restart. Update thread only. */
@@ -321,8 +341,9 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
 +            hookRegistered = true;
 +            Runtime.getRuntime().addShutdownHook(new Thread(SPaperOps::startInstallHelper, "SPaper Update Install"));
 +        }
-+    }
-+
+     }
+ 
+-    private static void check(final boolean manual, final Consumer<String> reply) {
 +    private static void startInstallHelper() {
 +        final @Nullable Path source = pendingSource;
 +        final @Nullable Path target = pendingTarget;
@@ -377,10 +398,13 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
 +            .connectTimeout(Duration.ofSeconds(10))
 +            .followRedirects(HttpClient.Redirect.NORMAL)
 +            .build();
-     }
- 
-     private static void check(final boolean manual, final Consumer<String> reply) {
-@@ -129,11 +445,7 @@ public final class SPaperOps {
++    }
++
++    /** {@code forDownload}: part of /spaper update download, so no "run /spaper update download" hint. */
++    private static void check(final boolean manual, final boolean forDownload, final Consumer<String> reply) {
+         final Optional<McVersion> running = running();
+         final OptionalInt build = build();
+         if (running.isEmpty() || build.isEmpty()) {
              return;
          }
          try {
@@ -393,7 +417,25 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
                  "SPaper/" + running.get() + "-" + build.getAsInt()).fetch();
              final UpdateChoice choice = UpdateChoice.pick(releases, running.get(), build.getAsInt());
              last = new CheckResult(System.currentTimeMillis(), choice, null);
-@@ -153,6 +465,9 @@ public final class SPaperOps {
+-            final List<String> lines = UpdateMessages.firstCheck(choice, running.get(), build.getAsInt(), mode());
+             final @Nullable SPaperRelease update = choice.update();
+-            if (!announced || (update != null && update.build() != announcedBuild)) {
++            final @Nullable String heldReason = update == null ? null : UpdateState.load(stateFile()).held().get(update.build());
++            final List<String> lines = UpdateMessages.firstCheck(choice, running.get(), build.getAsInt(),
++                forDownload ? UpdateMode.DOWNLOAD : mode(), heldReason);
++            final boolean logged = !announced || (update != null && update.build() != announcedBuild);
++            if (logged) {
+                 announced = true;
+                 announcedBuild = update == null ? 0 : update.build();
+                 lines.forEach(LOG::info);
+             }
+             if (manual) {
+-                lines.forEach(reply);
++                lines.forEach(line -> Replies.tell(reply, line, logged));
+             }
+             final @Nullable SPaperRelease newer = choice.newerLine();
+             if (newer != null && !newerLineAnnounced) {
+@@ -153,16 +471,20 @@ public final class SPaperOps {
                  UpdateMessages.newerLine(newer).forEach(LOG::info);
                  LOG.info(UpdateMessages.targetSummary(newer.minecraft(), targetScan(running.get(), newer.minecraft())));
              }
@@ -403,8 +445,21 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..402dbcb9e0a5d4a831bed2e9ee965e18
          } catch (final IOException e) {
              final @Nullable CheckResult previous = last;
              final String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+             last = new CheckResult(System.currentTimeMillis(), previous == null ? null : previous.choice(), reason);
+-            if (!warned) {
++            final boolean logged = !warned;
++            if (logged) {
+                 warned = true;
+                 LOG.warn(UpdateMessages.checkFailed(reason));
+             }
+             if (manual) {
+-                reply.accept(UpdateMessages.checkFailed(reason));
++                Replies.tell(reply, UpdateMessages.checkFailed(reason), logged);
+             }
+         } catch (final RuntimeException e) {
+             LOG.warn("Update check failed", e);
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index 1fd6ce053c8e0dabc9c1b1fcb6f53aa43746a9b0..256a44eab69dfb0b8b67fc0dfdfe8f944c85d4bf 100644
+index 1fd6ce053c8e0dabc9c1b1fcb6f53aa43746a9b0..161be5aff7e00b1eef42b1d611f7ea7cb0506d73 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 @@ -487,7 +487,7 @@ public final class SPaperCommand extends Command {
@@ -416,7 +471,16 @@ index 1fd6ce053c8e0dabc9c1b1fcb6f53aa43746a9b0..256a44eab69dfb0b8b67fc0dfdfe8f94
  
      private boolean executeUpdate(final CommandSender sender, final String[] args) {
          if (args.length == 1) {
-@@ -504,6 +504,15 @@ public final class SPaperCommand extends Command {
+@@ -498,12 +498,23 @@ public final class SPaperCommand extends Command {
+             return true;
+         }
+         final MinecraftServer server = MinecraftServer.getServer();
+-        final java.util.function.Consumer<String> reply = line -> server.execute(() -> sender.sendMessage(text(line, GRAY)));
++        final java.util.function.Consumer<String> toSender = line -> server.execute(() -> sender.sendMessage(text(line, GRAY)));
++        final java.util.function.Consumer<String> reply = sender instanceof org.bukkit.command.ConsoleCommandSender
++            ? com.swag617.spaper.ops.Replies.console(toSender) : toSender;
+         if (args.length == 2 && args[1].equalsIgnoreCase("check")) {
+             sender.sendMessage(text("Checking GitHub for SPaper updates...", GRAY));
              com.swag617.spaper.SPaperOps.checkNow(reply);
              return true;
          }
@@ -713,6 +777,46 @@ index 0000000000000000000000000000000000000000..9296168c12572463d7f3d785d1cd1994
 +        return parts.length < 3 ? line : parts[1] + " (" + parts[2] + ")";
 +    }
 +}
+diff --git a/src/main/java/com/swag617/spaper/ops/Replies.java b/src/main/java/com/swag617/spaper/ops/Replies.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbc90875de3a84d0ddc1fdac628ebaa1186af139
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/Replies.java
+@@ -0,0 +1,34 @@
++package com.swag617.spaper.ops;
++
++import java.util.function.Consumer;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Command replies for work that also writes to the server log. The console already shows every
++ * log line, so a reply to the console skips lines that were logged; players get every line.
++ */
++@DefaultQualifier(NonNull.class)
++public final class Replies {
++    private record Console(Consumer<String> delegate) implements Consumer<String> {
++        @Override
++        public void accept(final String line) {
++            this.delegate.accept(line);
++        }
++    }
++
++    private Replies() {
++    }
++
++    /** Wraps the reply channel of a command run from the console. */
++    public static Consumer<String> console(final Consumer<String> delegate) {
++        return new Console(delegate);
++    }
++
++    /** Sends {@code line}, unless it was {@code logged} and the reply goes to the console. */
++    public static void tell(final Consumer<String> reply, final String line, final boolean logged) {
++        if (!(logged && reply instanceof Console)) {
++            reply.accept(line);
++        }
++    }
++}
 diff --git a/src/main/java/com/swag617/spaper/ops/Sha256.java b/src/main/java/com/swag617/spaper/ops/Sha256.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..b26393d6d8921d12545e4f4f1bb8e0fb37f06750
@@ -876,6 +980,44 @@ index 0000000000000000000000000000000000000000..7cad7204f643a9d7ca9418f1571d2aa7
 +        }
 +    }
 +}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
+index 5552daf2fdb6bc1bfabf1388e790ebc3a88d598d..bbe1ea199441e86d80509a4b241bf5ac38adaa21 100644
+--- a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
++++ b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
+@@ -5,6 +5,7 @@ import com.swag617.spaper.compat.PluginTarget;
+ import java.util.ArrayList;
+ import java.util.List;
+ import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.checkerframework.framework.qual.DefaultQualifier;
+ 
+ /** The console wording for update checks. */
+@@ -26,6 +27,25 @@ public final class UpdateMessages {
+         return out;
+     }
+ 
++    /** As {@link #firstCheck(UpdateChoice, McVersion, int, UpdateMode)}; a held update says so instead of the download hint. */
++    public static List<String> firstCheck(final UpdateChoice choice, final McVersion running, final int build, final UpdateMode mode,
++                                          final @Nullable String heldReason) {
++        final List<String> lines = firstCheck(choice, running, build, mode);
++        if (heldReason == null || choice.update() == null) {
++            return lines;
++        }
++        return List.of(lines.get(0), "It's held (" + heldReason + "), so SPaper won't install it on its own."
++            + " /spaper update download installs it anyway.");
++    }
++
++    public static String held(final int build, final String reason) {
++        return "SPaper build " + build + " is held: " + reason + ".";
++    }
++
++    public static String heldStatus(final int build, final String reason) {
++        return "Held: build " + build + " (" + reason + ")";
++    }
++
+     public static List<String> newerLine(final SPaperRelease release) {
+         return List.of("SPaper for Minecraft " + release.minecraft() + " is also out (" + release.tag()
+             + "). Moving to a new Minecraft version changes your worlds for good, so SPaper never does it for you.");
 diff --git a/src/main/java/com/swag617/spaper/ops/UpdateState.java b/src/main/java/com/swag617/spaper/ops/UpdateState.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..ec39266ba411f1ebeb0670493134a228d56ad956
@@ -1317,6 +1459,47 @@ index 0000000000000000000000000000000000000000..c534e099d38af85f34b3d4faabf13606
 +        assertTrue(r.detail().contains("can't read its known-issues list"), r.detail());
 +    }
 +}
+diff --git a/src/test/java/com/swag617/spaper/ops/RepliesTest.java b/src/test/java/com/swag617/spaper/ops/RepliesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e984bae7d0979ae95fff38b8cd66d4901e03ffe9
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/RepliesTest.java
+@@ -0,0 +1,35 @@
++package com.swag617.spaper.ops;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.function.Consumer;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class RepliesTest {
++    @Test
++    void consoleSkipsLinesAlreadyLogged() {
++        final List<String> seen = new ArrayList<>();
++        final Consumer<String> console = Replies.console(seen::add);
++        Replies.tell(console, "logged", true);
++        Replies.tell(console, "only a reply", false);
++        assertEquals(List.of("only a reply"), seen);
++    }
++
++    @Test
++    void playersGetEverything() {
++        final List<String> seen = new ArrayList<>();
++        final Consumer<String> player = seen::add;
++        Replies.tell(player, "logged", true);
++        Replies.tell(player, "only a reply", false);
++        assertEquals(List.of("logged", "only a reply"), seen);
++    }
++
++    @Test
++    void plainAcceptStillReachesConsole() {
++        final List<String> seen = new ArrayList<>();
++        Replies.console(seen::add).accept("direct");
++        assertEquals(List.of("direct"), seen);
++    }
++}
 diff --git a/src/test/java/com/swag617/spaper/ops/TrialPatchTest.java b/src/test/java/com/swag617/spaper/ops/TrialPatchTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c6a9dffb7600ebb2b2a12bd5610c5793b1297a9c
@@ -1369,6 +1552,32 @@ index 0000000000000000000000000000000000000000..c6a9dffb7600ebb2b2a12bd5610c5793
 +        assertEquals(OptionalInt.empty(), TrialPatch.readBuildNumber(this.dir.resolve("missing.jar")));
 +    }
 +}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
+index 3276d5c74488abc7fd8c95109fc379b3c82ace45..bb05c1a406efc30aacbb4ca9fc7a42e2f767b8db 100644
+--- a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
++++ b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
+@@ -38,6 +38,21 @@ class UpdateMessagesTest {
+         assertEquals(1, UpdateMessages.firstCheck(new UpdateChoice(r("1.21.11", 4), null), v("1.21.11"), 3, UpdateMode.DOWNLOAD).size());
+     }
+ 
++    @Test
++    void heldUpdateSaysSo() {
++        final List<String> lines = UpdateMessages.firstCheck(new UpdateChoice(r("1.21.11", 903), null), v("1.21.11"), 901, UpdateMode.DOWNLOAD,
++            "UpdateProbe: IllegalStateException during enable");
++        assertEquals(2, lines.size());
++        assertEquals("It's held (UpdateProbe: IllegalStateException during enable), so SPaper won't install it on its own."
++            + " /spaper update download installs it anyway.", lines.get(1));
++    }
++
++    @Test
++    void heldLines() {
++        assertEquals("SPaper build 902 is held: its known-issues list flags UpdateProbe.", UpdateMessages.held(902, "its known-issues list flags UpdateProbe"));
++        assertEquals("Held: build 902 (its known-issues list flags UpdateProbe)", UpdateMessages.heldStatus(902, "its known-issues list flags UpdateProbe"));
++    }
++
+     @Test
+     void newerLine() {
+         assertEquals(List.of("SPaper for Minecraft 26.2 is also out (v26.2-build.3). Moving to a new Minecraft version changes your worlds for good, so SPaper never does it for you."),
 diff --git a/src/test/java/com/swag617/spaper/ops/UpdateStateTest.java b/src/test/java/com/swag617/spaper/ops/UpdateStateTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2f7cb3dc796f8de8713701168cd81845ea8ba6b5

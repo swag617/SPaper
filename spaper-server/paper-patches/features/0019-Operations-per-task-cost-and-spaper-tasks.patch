@@ -34,12 +34,12 @@ index f699ce18ca044f813e194ef2786b7ea853ea86e7..8da2c1213cb529da10eb7b86f90e4735
      }
  
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 751071fe3c046736f67ec072e6de73cda72164b5..9f0ff80e55fc0172e651eefa9cc7f8bf9fb53d02 100644
+index 0457330fb3a5a794ad9110bfccd104021fb9d8c7..7f149c020b0174de03db9b843ffbb1896089c86d 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
-@@ -17,6 +17,10 @@ import com.swag617.spaper.ops.JarInstall;
- import com.swag617.spaper.ops.KnownIssuesGate;
+@@ -18,6 +18,10 @@ import com.swag617.spaper.ops.KnownIssuesGate;
  import com.swag617.spaper.ops.ReleaseClient;
+ import com.swag617.spaper.ops.Replies;
  import com.swag617.spaper.ops.SPaperRelease;
 +import com.swag617.spaper.ops.TaskCostTracker;
 +import com.swag617.spaper.ops.TaskKey;
@@ -48,7 +48,7 @@ index 751071fe3c046736f67ec072e6de73cda72164b5..9f0ff80e55fc0172e651eefa9cc7f8bf
  import com.swag617.spaper.ops.UpdateChoice;
  import com.swag617.spaper.ops.UpdateMessages;
  import com.swag617.spaper.ops.UpdateMode;
-@@ -52,6 +56,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
+@@ -53,6 +57,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
  import org.apache.logging.log4j.LogManager;
  import org.apache.logging.log4j.Logger;
  import org.bukkit.Bukkit;
@@ -56,7 +56,7 @@ index 751071fe3c046736f67ec072e6de73cda72164b5..9f0ff80e55fc0172e651eefa9cc7f8bf
  import org.bukkit.plugin.Plugin;
  import org.checkerframework.checker.nullness.qual.NonNull;
  import org.checkerframework.checker.nullness.qual.Nullable;
-@@ -140,6 +145,83 @@ public final class SPaperOps {
+@@ -141,6 +146,83 @@ public final class SPaperOps {
          }
      }
  
@@ -141,7 +141,7 @@ index 751071fe3c046736f67ec072e6de73cda72164b5..9f0ff80e55fc0172e651eefa9cc7f8bf
      public static boolean replacesPaperUpdateCheck() {
          return true;
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index 9daa169b2fc0d3023aaae0daab2a5cd1a0c58f71..cb769e2223918387152f95c00a72554f23a979cc 100644
+index 540425c803ed1ffd12c01c2e455ee25b66adfce0..11fae7fc1bfbc17d035fe6b415a7e03fab3251d2 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 @@ -61,8 +61,8 @@ public final class SPaperCommand extends Command {
@@ -203,7 +203,7 @@ index 9daa169b2fc0d3023aaae0daab2a5cd1a0c58f71..cb769e2223918387152f95c00a72554f
          if (args[0].equalsIgnoreCase("health")) {
              if (!testPermission(sender, BASE_PERM + ".health")) {
                  return true;
-@@ -521,6 +541,24 @@ public final class SPaperCommand extends Command {
+@@ -523,6 +543,24 @@ public final class SPaperCommand extends Command {
          return true;
      }
  
