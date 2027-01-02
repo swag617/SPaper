@@ -34,7 +34,7 @@ index f699ce18ca044f813e194ef2786b7ea853ea86e7..8da2c1213cb529da10eb7b86f90e4735
      }
  
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 0457330fb3a5a794ad9110bfccd104021fb9d8c7..7f149c020b0174de03db9b843ffbb1896089c86d 100644
+index 7df9dafa56b7aed36c405e528de74e3a733871a2..7c1a5d140af0ad1b6f9f888c007fe5805cf17109 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -18,6 +18,10 @@ import com.swag617.spaper.ops.KnownIssuesGate;
@@ -253,7 +253,7 @@ index 0000000000000000000000000000000000000000..cc8c16356fdbbbb6d3e849531346b904
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/SyncLine.java b/src/main/java/com/swag617/spaper/ops/SyncLine.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbf485130d2e769dac91dca89fb2346785fb11af
+index 0000000000000000000000000000000000000000..14a42bcc0858a50145d87c66791dcc943bf50821
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/SyncLine.java
 @@ -0,0 +1,17 @@
@@ -266,7 +266,7 @@ index 0000000000000000000000000000000000000000..fbf485130d2e769dac91dca89fb23467
 +/**
 + * One main-thread task group over a window. {@code repeatingIds} are the sorted ids of its
 + * repeating tasks that ran in the window (empty: only one-shot runs). {@code period} is the
-+ * latest repeating period seen, or the latest one-shot period (0 or less) when there are no ids.
++ * first id's period (the id a row shows), or the latest one-shot period (0 or less) when there are no ids.
 + */
 +@DefaultQualifier(NonNull.class)
 +public record SyncLine(TaskKey key, List<Integer> repeatingIds, long period, double msPerTick, long runs, long errors) {
@@ -276,10 +276,10 @@ index 0000000000000000000000000000000000000000..fbf485130d2e769dac91dca89fb23467
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/TaskCostTracker.java b/src/main/java/com/swag617/spaper/ops/TaskCostTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce78681976a
+index 0000000000000000000000000000000000000000..e9ad81090b996c2e6915eb83d347384c0a30e69c
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/TaskCostTracker.java
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,390 @@
 +package com.swag617.spaper.ops;
 +
 +import java.util.ArrayList;
@@ -522,7 +522,6 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +        final long[] errors = new long[SLOTS];
 +        final IdTable ids = new IdTable();
 +        long lastMinute = -1L;
-+        long repeatingPeriod;
 +        long lastPeriod;
 +
 +        Acc() {
@@ -544,8 +543,7 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +            }
 +            this.lastPeriod = period;
 +            if (period > 0L) {
-+                this.repeatingPeriod = period;
-+                this.ids.put(id, minute);
++                this.ids.put(id, minute, period);
 +            }
 +            this.lastMinute = minute;
 +        }
@@ -565,9 +563,9 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +            return new Totals(n, r, e);
 +        }
 +
-+        /** The latest repeating period when repeating tasks ran in the window, else the latest (one-shot) period. */
++        /** The first id's period when repeating tasks ran in the window (the id the row shows), else the latest (one-shot) period. */
 +        long period(final List<Integer> idsInWindow) {
-+            return idsInWindow.isEmpty() ? this.lastPeriod : this.repeatingPeriod;
++            return idsInWindow.isEmpty() ? this.lastPeriod : this.ids.periodOf(idsInWindow.get(0));
 +        }
 +    }
 +
@@ -575,15 +573,17 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +    private static final class IdTable {
 +        private int[] ids = new int[4];
 +        private long[] minutes = new long[4];
++        private long[] periods = new long[4];
 +        private boolean[] used = new boolean[4];
 +        private int size;
 +
-+        void put(final int id, final long minute) {
++        void put(final int id, final long minute, final long period) {
 +            final int mask = this.ids.length - 1;
 +            int i = hash(id) & mask;
 +            while (this.used[i]) {
 +                if (this.ids[i] == id) {
 +                    this.minutes[i] = minute;
++                    this.periods[i] = period;
 +                    return;
 +                }
 +                i = (i + 1) & mask;
@@ -591,9 +591,23 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +            this.used[i] = true;
 +            this.ids[i] = id;
 +            this.minutes[i] = minute;
++            this.periods[i] = period;
 +            if (++this.size * 2 > this.ids.length) {
 +                this.rehash(this.ids.length * 2, Long.MIN_VALUE);
 +            }
++        }
++
++        /** The period last recorded for {@code id}; 0 if it isn't in the table. */
++        long periodOf(final int id) {
++            final int mask = this.ids.length - 1;
++            int i = hash(id) & mask;
++            while (this.used[i]) {
++                if (this.ids[i] == id) {
++                    return this.periods[i];
++                }
++                i = (i + 1) & mask;
++            }
++            return 0L;
 +        }
 +
 +        List<Integer> since(final long minute) {
@@ -627,9 +641,11 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +        private void rehash(final int capacity, final long keepFrom) {
 +            final int[] oldIds = this.ids;
 +            final long[] oldMinutes = this.minutes;
++            final long[] oldPeriods = this.periods;
 +            final boolean[] oldUsed = this.used;
 +            this.ids = new int[capacity];
 +            this.minutes = new long[capacity];
++            this.periods = new long[capacity];
 +            this.used = new boolean[capacity];
 +            this.size = 0;
 +            final int mask = capacity - 1;
@@ -642,6 +658,7 @@ index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce7
 +                    this.used[i] = true;
 +                    this.ids[i] = oldIds[j];
 +                    this.minutes[i] = oldMinutes[j];
++                    this.periods[i] = oldPeriods[j];
 +                    this.size++;
 +                }
 +            }
@@ -961,10 +978,10 @@ index 17680f112d0c7e7aee07e34477daa21ef2ddaa6f..e4dca4049b35689cbab13e151da63258
          return (this.period == CraftTask.CANCEL);
 diff --git a/src/test/java/com/swag617/spaper/ops/TaskCostTrackerTest.java b/src/test/java/com/swag617/spaper/ops/TaskCostTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..12b4d88a7f5ff4abd3134ef65e18df7748db2fd5
+index 0000000000000000000000000000000000000000..c64a926b30769e6ea5b98dc964e3053f696dc128
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/TaskCostTrackerTest.java
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,280 @@
 +package com.swag617.spaper.ops;
 +
 +import java.lang.management.ManagementFactory;
@@ -1043,6 +1060,27 @@ index 0000000000000000000000000000000000000000..12b4d88a7f5ff4abd3134ef65e18df77
 +        assertTrue(line.period() <= 0L);
 +        assertEquals(4L, line.runs());
 +        assertEquals(4.0, line.msPerTick(), 1e-9);
++    }
++
++    @Test
++    void mixedPeriodsShowTheFirstIdsPeriod() {
++        ticks(1);
++        this.tracker.sync(B, 5, 20L, MS, false);
++        this.tracker.sync(B, 7, 3L, MS, false);
++        this.tracker.sync(B, 9, 3L, MS, false);
++        assertEquals(List.of(5, 7, 9), only(TaskWindow.ONE_MINUTE).repeatingIds());
++        assertEquals(20L, only(TaskWindow.ONE_MINUTE).period());
++        this.tracker.sync(B, 5, 20L, MS, false);
++        this.tracker.sync(B, 7, 3L, MS, false);
++        assertEquals(20L, only(TaskWindow.FIFTEEN_MINUTES).period());
++        ticks(MINUTE_TICKS);
++        this.tracker.async(B, 11, 3L, MS, false);
++        this.tracker.async(B, 10, 40L, MS, false);
++        this.tracker.async(B, 11, 3L, MS, false);
++        ticks(MINUTE_TICKS);
++        final List<AsyncLine> async = this.tracker.topAsync(TaskWindow.ONE_MINUTE, 5, 0L);
++        assertEquals(List.of(10, 11), async.get(0).repeatingIds());
++        assertEquals(40L, async.get(0).period());
 +    }
 +
 +    @Test

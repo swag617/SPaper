@@ -19,7 +19,7 @@ index e43a637e1b078b56d533fc3dad541e077397074a..669032ae06f0fa2a96f4eb8fcd64df26
 +    }
  }
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 7f149c020b0174de03db9b843ffbb1896089c86d..977a41723d8294885e3d224de45982679403e219 100644
+index 7c1a5d140af0ad1b6f9f888c007fe5805cf17109..8864e82108320613dc6b2d5b5485ca9ce67f06fe 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -20,6 +20,7 @@ import com.swag617.spaper.ops.Replies;
@@ -30,7 +30,7 @@ index 7f149c020b0174de03db9b843ffbb1896089c86d..977a41723d8294885e3d224de4598267
  import com.swag617.spaper.ops.TaskWindow;
  import com.swag617.spaper.ops.TasksView;
  import com.swag617.spaper.ops.UpdateChoice;
-@@ -217,12 +218,73 @@ public final class SPaperOps {
+@@ -217,12 +218,76 @@ public final class SPaperOps {
          }
      }
  
@@ -55,37 +55,40 @@ index 7f149c020b0174de03db9b843ffbb1896089c86d..977a41723d8294885e3d224de4598267
      }
  
 +    /** {@code /spaper tasks pause <id>}. Main thread. */
-+    public static List<String> pauseTask(final int id, final String by) {
++    public static void pauseTask(final int id, final String by, final Consumer<String> reply) {
 +        final @Nullable CraftTask task = pendingTask(id);
 +        final Optional<String> refusal = TaskPauses.refusal(id, task != null, task == null ? 0L : task.spaperPeriod(), task != null && task.spaperPaused);
 +        if (refusal.isPresent() || task == null) {
-+            return List.of(refusal.orElse("No scheduled task #" + id + "."));
++            reply.accept(refusal.orElse("No scheduled task #" + id + "."));
++            return;
 +        }
 +        task.spaperPaused = true;
 +        PAUSES.pause(id, key(task), by, System.currentTimeMillis());
 +        final String message = TaskPauses.pausedMessage(new TaskPauses.Paused(id, key(task), by, System.currentTimeMillis()));
 +        LOG.info(message);
++        Replies.tell(reply, message, true);
 +        if (Bukkit.getScheduler().isCurrentlyRunning(id)) {
-+            return List.of(message, "It's running right now; that run finishes, and the runs after it are skipped.");
++            reply.accept("It's running right now; that run finishes, and the runs after it are skipped.");
 +        }
-+        return List.of(message);
 +    }
 +
 +    /** {@code /spaper tasks resume <id>}. Main thread. */
-+    public static List<String> resumeTask(final int id, final String by) {
++    public static void resumeTask(final int id, final String by, final Consumer<String> reply) {
 +        PAUSES.resume(id);
 +        final @Nullable CraftTask task = pendingTask(id);
 +        if (task == null) {
-+            return List.of("No scheduled task #" + id + ".");
++            reply.accept("No scheduled task #" + id + ".");
++            return;
 +        }
 +        if (!task.spaperPaused) {
-+            return List.of("Task #" + id + " isn't paused.");
++            reply.accept("Task #" + id + " isn't paused.");
++            return;
 +        }
 +        task.spaperPaused = false;
 +        final String message = "Task #" + id + " (" + key(task).plugin() + ", " + com.swag617.spaper.ops.TaskNames.display(key(task).taskClass())
 +            + ") resumed by " + by + ".";
 +        LOG.info(message);
-+        return List.of(message);
++        Replies.tell(reply, message, true);
 +    }
 +
 +    private static @Nullable CraftTask pendingTask(final int id) {
@@ -106,10 +109,10 @@ index 7f149c020b0174de03db9b843ffbb1896089c86d..977a41723d8294885e3d224de4598267
      public static boolean replacesPaperUpdateCheck() {
          return true;
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index 11fae7fc1bfbc17d035fe6b415a7e03fab3251d2..2efaf52cc0475c678d36d96e22d8ffcff42da794 100644
+index 11fae7fc1bfbc17d035fe6b415a7e03fab3251d2..24abfef97d622cbd960417837171fcc2b80cc3a3 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-@@ -543,15 +543,35 @@ public final class SPaperCommand extends Command {
+@@ -543,15 +543,38 @@ public final class SPaperCommand extends Command {
          return true;
      }
  
@@ -131,10 +134,13 @@ index 11fae7fc1bfbc17d035fe6b415a7e03fab3251d2..2efaf52cc0475c678d36d96e22d8ffcf
 +                sender.sendMessage(text("Usage: /spaper tasks " + (pause ? "pause" : "resume") + " <id>", RED));
 +                return true;
 +            }
-+            final List<String> lines = pause ? com.swag617.spaper.SPaperOps.pauseTask(id, sender.getName())
-+                : com.swag617.spaper.SPaperOps.resumeTask(id, sender.getName());
-+            for (final String line : lines) {
-+                sender.sendMessage(text(line, GRAY));
++            final java.util.function.Consumer<String> toSender = line -> sender.sendMessage(text(line, GRAY));
++            final java.util.function.Consumer<String> reply = sender instanceof org.bukkit.command.ConsoleCommandSender
++                ? com.swag617.spaper.ops.Replies.console(toSender) : toSender;
++            if (pause) {
++                com.swag617.spaper.SPaperOps.pauseTask(id, sender.getName(), reply);
++            } else {
++                com.swag617.spaper.SPaperOps.resumeTask(id, sender.getName(), reply);
 +            }
 +            return true;
 +        }
