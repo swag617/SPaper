@@ -28,6 +28,8 @@ than a fork with hundreds of patches.
       see [Data](#data))
 - [x] Stage 3: Compatibility (`compatcheck --target`, stale jar check, opt-in version shims;
       see [Compatibility](#compatibility))
+- [x] Stage 4: Operations (update checks, checked and staged updates with automatic rollback,
+      per-task cost and pausing a misbehaving task; see [Operations](#operations))
 
 SPaper is maintained as parallel version branches rather than one moving line: `main` is the
 frozen 1.21.11 baseline, and each newer Minecraft version gets its own `<version>-rebase` branch
@@ -291,6 +293,103 @@ compatibility:
   # Plugin name: Minecraft version it should be told, quoted. At your own risk; restart to apply.
   version-shims:
     AdvancedChests: "1.21.11"
+```
+
+## Operations
+
+SPaper can keep its own jar up to date and can pause a scheduled plugin task that misbehaves,
+both without a restart. It never restarts the server itself.
+
+### Updates
+
+- **Modes.** Set `operations.auto-update.mode` in `spaper.yml`:
+  - `notify` (the default) checks SPaper's GitHub releases 60 seconds after startup and every 6
+    hours after that. It logs one line when a newer build for your Minecraft version is out,
+    and `/version` and `/spaper update` show it too. When a newer Minecraft line has a release,
+    it says so once, with a `compatcheck --target` summary of your plugins.
+  - `download` does the same, then downloads the new build, checks it, and stages it for the
+    next restart.
+  - `off` makes no checks.
+- **What is sent.** One request to GitHub's public release list for SPaper
+  (`api.github.com/repos/swag617/SPaper/releases`) with a `SPaper/<minecraft>-<build>`
+  User-Agent, then the jar download itself. Nothing about your server, players or plugins.
+- **Checks before staging.** A downloaded build is only staged if all of these pass:
+  - its size and SHA-256 match what GitHub publishes for it;
+  - it patches cleanly (the new jar's own patch step runs in a scratch folder, reusing your
+    cached Mojang jar, limited to 512 MB and 3 minutes; it took about 3.5 seconds and 350 MB);
+  - it reports the build number it was published as;
+  - its known-issues list doesn't flag any plugin you run that this build doesn't already flag.
+
+  A build that fails a check is held, and `/spaper update` says why. `/spaper update download`
+  installs a held build anyway.
+- **Staging.** The new jar takes the filename you launched, so your start script doesn't change,
+  and the current jar is kept in `spaper-data/updates/previous/`. On Linux and macOS the jar is
+  replaced straight away (the running server keeps the copy it opened). On Windows the running
+  jar is locked, so a small hidden helper replaces it as soon as the server exits and writes the
+  result to `spaper-data/updates/apply-result.txt`.
+- **After the restart.** SPaper compares the new boot report with the one from before the update. If a plugin that came up before now fails to enable, it names the plugin, stages the
+  previous build for the next restart, and holds the new one. With
+  `roll-back-on-new-failures: false` it tells you and keeps the new build. The comparison needs
+  the boot report (`diagnostics.boot-report.enabled`).
+
+Commands (op by default):
+
+- `/spaper update`: current state (running build, mode, newest build, anything staged or held).
+- `/spaper update check`: check now.
+- `/spaper update download`: download, check and stage the newest build now, held or not.
+- `/spaper update cancel`: undo a staged install or rollback. A cancelled build isn't installed
+  again automatically.
+- `/spaper update rollback`: stage the kept previous build for the next restart.
+
+### Scheduled tasks
+
+- `/spaper tasks [1m|15m]` lists the costliest scheduled plugin tasks over the last minute or
+  15 minutes (the default): main thread tasks in milliseconds per tick, async tasks in
+  milliseconds per run. Tasks are grouped by plugin and task class, and repeating tasks show
+  their id.
+- `/spaper tasks pause <id>` skips a repeating task's runs until `/spaper tasks resume <id>` or
+  a restart. The task stays scheduled, so the plugin sees nothing but the missed runs. One-shot
+  tasks can't be paused (that would cancel them). Pausing is never automatic and isn't saved.
+- Lag, freeze and crash incident reports list the costliest tasks of the last minute, each with
+  its pause command.
+
+What it did on real servers (copies):
+
+- On a 1.21.11 test server, download mode staged build 903 over build 901. The Windows helper
+  replaced the jar about a second after the server stopped. A test plugin that failed only on
+  903 triggered the automatic rollback, and the next restart was back on 901, with 903 held.
+- On an 84-plugin 26.2 server, the same checks staged build 903 about 3 seconds after the
+  download started, and the boot report was the same as before.
+- On an 82-plugin 1.21.11 server, pausing a sync or an async task stopped its runs while every other
+  task kept running, and resuming brought them back. A lag incident's report put the task that caused it first,
+  with its pause command.
+
+Known limits:
+
+- The Linux and macOS install path is covered by unit tests only; the end-to-end checks ran on
+  Windows.
+- Only paperclip jars from SPaper's GitHub releases are managed. A development build (no build
+  number) is left alone.
+- A paused task's plugin may be waiting on work the task does. Resume it, or restart, when you're
+  done investigating.
+
+Measured cost:
+
+- The update check and the download checks run on their own thread, never the main thread.
+- Timing scheduled tasks costs about 100 nanoseconds per task run (200 trivial tasks every tick
+  on an 82-plugin server, timing switched on and off in alternating 20 second blocks). With
+  `data.plugin-cost.enabled: false` it is off, along with per-plugin cost.
+
+In `spaper.yml`:
+
+```yaml
+operations:
+  auto-update:
+    # off, notify or download. SPaper never restarts the server.
+    mode: notify
+    # After a restart onto a new build, put the previous build back if a plugin that worked
+    # before fails to enable.
+    roll-back-on-new-failures: true
 ```
 
 ## Publishing locally (for use in external plugin projects)
