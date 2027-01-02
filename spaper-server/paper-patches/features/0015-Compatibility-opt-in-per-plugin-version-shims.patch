@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 01:07:52 -0500
+Subject: [PATCH] Compatibility: opt-in per-plugin version shims
+
+compatibility.version-shims in spaper.yml maps a plugin name to the
+Minecraft version string it should be told (quoted; at your own risk).
+getMinecraftVersion, getBukkitVersion, getVersion and ServerBuildInfo's
+version id and name return the shim only when the immediate caller is
+that plugin's class; server code and every other plugin see the real
+version. Each shim logs a warning at startup, a shim naming no installed
+plugin is reported, and compatcheck lists the active shims.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperCompat.java b/src/main/java/com/swag617/spaper/SPaperCompat.java
+index 1d9b3ca870a1821bab24471c1a876549913c6396..128f9dfb5d25cdeff7095baed583bc2422858937 100644
+--- a/src/main/java/com/swag617/spaper/SPaperCompat.java
++++ b/src/main/java/com/swag617/spaper/SPaperCompat.java
+@@ -3,13 +3,19 @@ package com.swag617.spaper;
+ import com.swag617.spaper.compat.StaleJarCheck;
+ import com.swag617.spaper.compat.StaleJarFacts;
+ import com.swag617.spaper.compat.StaleJarResult;
++import com.swag617.spaper.compat.VersionShims;
++import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
+ import io.papermc.paper.ServerBuildInfo;
+ import java.net.URISyntaxException;
+ import java.nio.file.Path;
+ import java.security.CodeSource;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
+ import org.apache.logging.log4j.LogManager;
+ import org.bukkit.Bukkit;
+ import org.bukkit.craftbukkit.CraftServer;
++import org.bukkit.plugin.Plugin;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.checkerframework.framework.qual.DefaultQualifier;
+@@ -27,8 +33,52 @@ public final class SPaperCompat {
+     private SPaperCompat() {
+     }
+ 
++    /** Called at the start of plugin loading, before any plugin can read the version. */
++    public static void install() {
++        try {
++            final Map<String, String> parsed = VersionShims.parse(SPaperConfig.compatibilityVersionShims,
++                warning -> LogManager.getLogger("SPaper").warn("[SPaper] " + warning));
++            if (parsed.isEmpty()) {
++                return;
++            }
++            final VersionShims shims = new VersionShims(parsed, SPaperCompat::pluginOfClass);
++            final String realMc = Bukkit.getMinecraftVersion();
++            VersionShims.install(shims);
++            for (final String warning : shims.startupWarnings(realMc)) {
++                LogManager.getLogger("SPaper").warn("[SPaper] " + warning);
++            }
++        } catch (final RuntimeException | LinkageError e) {
++            VersionShims.install(null);
++            LogManager.getLogger("SPaper").warn("[SPaper] Version shims failed to load; every plugin sees the real version", e);
++        }
++    }
++
++    /** Plugin name to the version it is told; empty when no shims are active. */
++    public static Map<String, String> activeShims() {
++        final VersionShims shims = VersionShims.active();
++        return shims == null ? Map.of() : shims.display();
++    }
++
++    private static @Nullable String pluginOfClass(final Class<?> type) {
++        return type.getClassLoader() instanceof ConfiguredPluginClassLoader loader ? loader.getConfiguration().getName() : null;
++    }
++
+     /** Called once the server has finished starting; the stale jar check runs on its own thread. */
+     public static void onStartupComplete() {
++        final VersionShims shims = VersionShims.active();
++        if (shims != null) {
++            try {
++                final List<String> installed = new ArrayList<>();
++                for (final Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
++                    installed.add(plugin.getName());
++                }
++                for (final String warning : shims.unknownPluginWarnings(installed)) {
++                    LogManager.getLogger("SPaper").warn("[SPaper] " + warning);
++                }
++            } catch (final RuntimeException e) {
++                LogManager.getLogger("SPaper").warn("[SPaper] Version shim check failed", e);
++            }
++        }
+         if (!SPaperConfig.compatibilityStaleJarCheck) {
+             return;
+         }
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index bfea9e92d6fc4d5ec83bec19d56208f30a99b864..a93638ed666c9b58c9ea50029d9cd7234d2cc67a 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -479,6 +479,7 @@ public final class SPaperCommand extends Command {
+             jars.add(CompatScanner.resolveJarFile(plugin));
+         }
+         final String serverJarLine = com.swag617.spaper.SPaperCompat.serverJarLine();
++        final java.util.Map<String, String> activeShims = com.swag617.spaper.SPaperCompat.activeShims();
+         final MinecraftServer server = MinecraftServer.getServer();
+         final Thread scanThread = new Thread(() -> {
+             final List<PluginTarget> results = new ArrayList<>(names.size());
+@@ -491,7 +492,7 @@ public final class SPaperCommand extends Command {
+                     com.swag617.spaper.compat.CompatKnownIssues.matchingTarget(names.get(i), target),
+                     TargetScanner.evaluate(scan, running, target), scan.error()));
+             }
+-            final List<String> lines = TargetReport.render(target, running, results, java.util.Map.of(), serverJarLine);
++            final List<String> lines = TargetReport.render(target, running, results, activeShims, serverJarLine);
+             server.execute(() -> sendTargetLines(sender, lines));
+         }, "SPaper-CompatCheck");
+         scanThread.setDaemon(true);
+@@ -514,6 +515,7 @@ public final class SPaperCommand extends Command {
+     private static void sendCompatReport(final CommandSender sender, final List<CompatPluginReport> reports) {
+         sender.sendMessage(text("SPaper Compatibility Check", GOLD));
+         sender.sendMessage(text(com.swag617.spaper.SPaperCompat.serverJarLine(), GRAY));
++        sender.sendMessage(text(TargetReport.shimsLine(com.swag617.spaper.SPaperCompat.activeShims()), GRAY));
+ 
+         int confirmedCount = 0;
+         int heuristicCount = 0;
+diff --git a/src/main/java/com/swag617/spaper/compat/VersionShims.java b/src/main/java/com/swag617/spaper/compat/VersionShims.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4071d2d23f49fd5df79fa778a8cd84f9ad436ae9
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/VersionShims.java
+@@ -0,0 +1,170 @@
++package com.swag617.spaper.compat;
++
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Set;
++import java.util.function.Consumer;
++import java.util.function.Function;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Opt-in, per-plugin version shims: a plugin the admin names is told a different Minecraft version
++ * by {@code getMinecraftVersion()}, {@code getBukkitVersion()}, {@code getVersion()} and
++ * {@code ServerBuildInfo}'s version id and name. Every other caller sees the real version.
++ *
++ * <p>Only the immediate caller decides: the first stack frame outside the server's version methods.
++ * A plugin calling into server code that itself reads the version gets the real value, so a shim
++ * never changes how the server behaves.
++ */
++@DefaultQualifier(NonNull.class)
++public final class VersionShims {
++    private static final Set<String> SKIPPED = Set.of(
++        VersionShims.class.getName(),
++        "org.bukkit.Bukkit",
++        "org.bukkit.craftbukkit.CraftServer",
++        "io.papermc.paper.ServerBuildInfoImpl"
++    );
++    private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
++    private static final int MAX_FRAMES = 16;
++    private static volatile @Nullable VersionShims active;
++
++    private final Map<String, String> shims;
++    private final Map<String, String> byLowerName;
++    private final ClassValue<Optional<String>> shimOfClass;
++
++    public VersionShims(final Map<String, String> shimsByPlugin, final Function<Class<?>, @Nullable String> pluginOfClass) {
++        this.shims = Collections.unmodifiableMap(new LinkedHashMap<>(shimsByPlugin));
++        this.byLowerName = new HashMap<>();
++        this.shims.forEach((plugin, version) -> this.byLowerName.put(plugin.toLowerCase(Locale.ROOT), version));
++        this.shimOfClass = new ClassValue<>() {
++            @Override
++            protected Optional<String> computeValue(final Class<?> type) {
++                final String plugin = pluginOfClass.apply(type);
++                return plugin == null ? Optional.empty() : Optional.ofNullable(VersionShims.this.byLowerName.get(plugin.toLowerCase(Locale.ROOT)));
++            }
++        };
++    }
++
++    public static void install(final @Nullable VersionShims shims) {
++        active = shims == null || shims.shims.isEmpty() ? null : shims;
++    }
++
++    public static @Nullable VersionShims active() {
++        return active;
++    }
++
++    /**
++     * Reads the {@code version-shims} section: plugin name to version string. Numbers are kept
++     * (YAML reads an unquoted 1.20 as 1.2) with a warning to quote them; anything else that is not
++     * a non-blank string is dropped with a warning.
++     */
++    public static Map<String, String> parse(final Map<String, ?> raw, final Consumer<String> warn) {
++        final Map<String, String> out = new LinkedHashMap<>();
++        raw.forEach((plugin, value) -> {
++            if (value instanceof String s && !s.isBlank()) {
++                out.put(plugin, s.trim());
++            } else if (value instanceof Number n) {
++                out.put(plugin, String.valueOf(n));
++                warn.accept("Version shim for '" + plugin + "' was read as the number " + n
++                    + "; quote it in spaper.yml (e.g. \"1.20\") so it is used exactly as written.");
++            } else {
++                warn.accept("Version shim for '" + plugin + "' is not a version string and was ignored; "
++                    + "use the form  " + plugin + ": \"1.21.11\"");
++            }
++        });
++        return out;
++    }
++
++    public static String minecraftVersion(final String real) {
++        final VersionShims shims = active;
++        if (shims == null) {
++            return real;
++        }
++        final String shim = shims.shimForCaller();
++        return shim == null ? real : shim;
++    }
++
++    public static String bukkitVersion(final String real) {
++        final VersionShims shims = active;
++        if (shims == null) {
++            return real;
++        }
++        final String shim = shims.shimForCaller();
++        return shim == null ? real : shimmedBukkitVersion(shim);
++    }
++
++    public static String fullVersion(final String real, final String realMc) {
++        final VersionShims shims = active;
++        if (shims == null) {
++            return real;
++        }
++        final String shim = shims.shimForCaller();
++        return shim == null ? real : shimmedFullVersion(real, realMc, shim);
++    }
++
++    public static String shimmedBukkitVersion(final String shim) {
++        return shim + "-R0.1-SNAPSHOT";
++    }
++
++    /** Replaces the leading Minecraft version and the {@code (MC: x)} suffix, leaving the rest. */
++    public static String shimmedFullVersion(final String real, final String realMc, final String shim) {
++        String out = real;
++        if (out.startsWith(realMc + "-")) {
++            out = shim + out.substring(realMc.length());
++        }
++        final String suffix = "(MC: " + realMc + ")";
++        final int at = out.lastIndexOf(suffix);
++        if (at >= 0) {
++            out = out.substring(0, at) + "(MC: " + shim + ")" + out.substring(at + suffix.length());
++        }
++        return out;
++    }
++
++    /** The shim for the first stack frame outside the version methods, or null. */
++    public @Nullable String shimForCaller() {
++        final Class<?> caller = WALKER.walk(frames -> frames
++            .limit(MAX_FRAMES)
++            .map(StackWalker.StackFrame::getDeclaringClass)
++            .filter(cls -> !SKIPPED.contains(cls.getName()))
++            .findFirst()
++            .orElse(null));
++        return caller == null ? null : this.shimOfClass.get(caller).orElse(null);
++    }
++
++    /** Plugin name to shimmed version, as configured. */
++    public Map<String, String> display() {
++        return this.shims;
++    }
++
++    public List<String> startupWarnings(final String realMc) {
++        final List<String> out = new ArrayList<>(this.shims.size());
++        this.shims.forEach((plugin, version) -> out.add("Version shim: " + plugin + " is told Minecraft " + version
++            + " (really " + realMc + "). This can hide real incompatibilities; remove it once the plugin updates. "
++            + "Changes need a restart."));
++        return out;
++    }
++
++    public List<String> unknownPluginWarnings(final Collection<String> installed) {
++        final Set<String> names = new HashSet<>();
++        for (final String name : installed) {
++            names.add(name.toLowerCase(Locale.ROOT));
++        }
++        final List<String> out = new ArrayList<>();
++        for (final String plugin : this.shims.keySet()) {
++            if (!names.contains(plugin.toLowerCase(Locale.ROOT))) {
++                out.add("Version shim for '" + plugin + "' has no matching plugin installed.");
++            }
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java b/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java
+index 74ffdc823e66fc5ec027c4b7c462382bcbfe2be2..ef43643b56f8eaaf894390e8c7cf657b6dc4d787 100644
+--- a/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java
++++ b/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java
+@@ -59,6 +59,18 @@ public record ServerBuildInfoImpl(
+         );
+     }
+ 
++    // SPaper start - compatibility: version shims
++    @Override
++    public String minecraftVersionId() {
++        return com.swag617.spaper.compat.VersionShims.minecraftVersion(this.minecraftVersionId);
++    }
++
++    @Override
++    public String minecraftVersionName() {
++        return com.swag617.spaper.compat.VersionShims.minecraftVersion(this.minecraftVersionName);
++    }
++    // SPaper end - compatibility: version shims
++
+     @Override
+     public boolean isBrandCompatible(final @NotNull Key brandId) {
+         return brandId.equals(this.brandId);
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 8913e9022358830f88a4221a5ad724b24272db34..f367d833eb0f6de0eab1d24573c111d730170f31 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -554,6 +554,7 @@ public final class CraftServer implements Server {
+     public void loadPlugins() {
+         com.swag617.spaper.SPaperDiagnostics.install(); // SPaper - diagnostics (exception grouping on the live console)
+         com.swag617.spaper.SPaperData.install(); // SPaper - data (history, plugin cost, incidents)
++        com.swag617.spaper.SPaperCompat.install(); // SPaper - compatibility: version shims, before any plugin loads
+         io.papermc.paper.plugin.entrypoint.LaunchEntryPointHandler.INSTANCE.enter(io.papermc.paper.plugin.entrypoint.Entrypoint.PLUGIN); // Paper - replace implementation
+     }
+ 
+@@ -651,17 +652,17 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public String getVersion() {
+-        return this.serverVersion + " (MC: " + this.console.getServerVersion() + ")";
++        return com.swag617.spaper.compat.VersionShims.fullVersion(this.serverVersion + " (MC: " + this.console.getServerVersion() + ")", this.console.getServerVersion()); // SPaper - compatibility: version shims
+     }
+ 
+     @Override
+     public String getBukkitVersion() {
+-        return this.bukkitVersion;
++        return com.swag617.spaper.compat.VersionShims.bukkitVersion(this.bukkitVersion); // SPaper - compatibility: version shims
+     }
+ 
+     @Override
+     public String getMinecraftVersion() {
+-        return this.console.getServerVersion();
++        return com.swag617.spaper.compat.VersionShims.minecraftVersion(this.console.getServerVersion()); // SPaper - compatibility: version shims
+     }
+ 
+     @Override
+diff --git a/src/test/java/com/swag617/spaper/compat/VersionShimsTest.java b/src/test/java/com/swag617/spaper/compat/VersionShimsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be19d605e4e79c4d5bd6ae96475e0d2cb22e9e32
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/VersionShimsTest.java
+@@ -0,0 +1,91 @@
++package com.swag617.spaper.compat;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class VersionShimsTest {
++    private static VersionShims probe(final String key) {
++        return new VersionShims(Map.of(key, "1.21.11"), cls -> cls == VersionShimsTest.class ? "ProbePlugin" : null);
++    }
++
++    /** Not mapped by the resolver: stands in for server code a plugin called into. */
++    static final class Helper {
++        static String minecraftVersion() {
++            return VersionShims.minecraftVersion("26.2");
++        }
++    }
++
++    @AfterEach
++    void reset() {
++        VersionShims.install(null);
++    }
++
++    @Test
++    void rewritesStrings() {
++        assertEquals("1.21.11-R0.1-SNAPSHOT", VersionShims.shimmedBukkitVersion("1.21.11"));
++        assertEquals("1.21.11-2-26.2-rebase@057900f (MC: 1.21.11)",
++            VersionShims.shimmedFullVersion("26.2-2-26.2-rebase@057900f (MC: 26.2)", "26.2", "1.21.11"));
++    }
++
++    @Test
++    void parseWarnsOnNumbersAndDropsBlanks() {
++        final Map<String, Object> raw = new LinkedHashMap<>();
++        raw.put("Numeric", 1.2D);
++        raw.put("Blank", "");
++        raw.put("Nested", Map.of("a", "b"));
++        raw.put("Good", "1.21.11");
++        final List<String> warnings = new ArrayList<>();
++        final Map<String, String> parsed = VersionShims.parse(raw, warnings::add);
++        assertEquals(Map.of("Numeric", "1.2", "Good", "1.21.11"), parsed);
++        assertEquals(3, warnings.size(), warnings.toString());
++        assertTrue(warnings.get(0).contains("Numeric") && warnings.get(0).contains("quote"), warnings.get(0));
++        assertTrue(warnings.get(1).contains("Blank"), warnings.get(1));
++        assertTrue(warnings.get(2).contains("Nested"), warnings.get(2));
++    }
++
++    @Test
++    void shimmedCallerGetsShim() {
++        VersionShims.install(probe("probeplugin"));
++        assertEquals("1.21.11", VersionShims.minecraftVersion("26.2"));
++        assertEquals("1.21.11-R0.1-SNAPSHOT", VersionShims.bukkitVersion("26.2-R0.1-SNAPSHOT"));
++        assertEquals("1.21.11-2-abc (MC: 1.21.11)", VersionShims.fullVersion("26.2-2-abc (MC: 26.2)", "26.2"));
++    }
++
++    @Test
++    void unshimmedCallerGetsReal() {
++        VersionShims.install(new VersionShims(Map.of("ProbePlugin", "1.21.11"), cls -> null));
++        assertEquals("26.2", VersionShims.minecraftVersion("26.2"));
++        assertEquals("26.2-R0.1-SNAPSHOT", VersionShims.bukkitVersion("26.2-R0.1-SNAPSHOT"));
++    }
++
++    @Test
++    void noInstalledShimsIsPassThrough() {
++        VersionShims.install(null);
++        assertEquals("26.2", VersionShims.minecraftVersion("26.2"));
++        assertEquals("26.2-2-abc (MC: 26.2)", VersionShims.fullVersion("26.2-2-abc (MC: 26.2)", "26.2"));
++    }
++
++    @Test
++    void onlyImmediateCallerDecides() {
++        VersionShims.install(probe("ProbePlugin"));
++        assertEquals("26.2", Helper.minecraftVersion());
++    }
++
++    @Test
++    void warningsText() {
++        final VersionShims shims = new VersionShims(Map.of("ProbePlugin", "1.21.11", "Nope", "1.21.11"), cls -> null);
++        assertTrue(shims.startupWarnings("26.2").contains(
++            "Version shim: ProbePlugin is told Minecraft 1.21.11 (really 26.2). This can hide real incompatibilities; "
++                + "remove it once the plugin updates. Changes need a restart."), shims.startupWarnings("26.2").toString());
++        assertEquals(List.of("Version shim for 'Nope' has no matching plugin installed."),
++            shims.unknownPluginWarnings(Set.of("probeplugin", "Other")));
++    }
++}
