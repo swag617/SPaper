@@ -5,7 +5,7 @@ Subject: [PATCH] Operations: download, verify and stage updates
 
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..5f62e814aa9df5f519cbf7ec816fded2e3b40bf7 100644
+index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263d1f6842e 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -2,16 +2,27 @@ package com.swag617.spaper;
@@ -422,7 +422,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..5f62e814aa9df5f519cbf7ec816fded2
 -            if (!announced || (update != null && update.build() != announcedBuild)) {
 +            final @Nullable String heldReason = update == null ? null : UpdateState.load(stateFile()).held().get(update.build());
 +            final List<String> lines = UpdateMessages.firstCheck(choice, running.get(), build.getAsInt(),
-+                forDownload ? UpdateMode.DOWNLOAD : mode(), heldReason);
++                forDownload ? UpdateMode.DOWNLOAD : mode(), forDownload ? null : heldReason);
 +            final boolean logged = !announced || (update != null && update.build() != announcedBuild);
 +            if (logged) {
                  announced = true;
