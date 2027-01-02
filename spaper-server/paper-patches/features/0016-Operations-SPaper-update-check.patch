@@ -333,12 +333,66 @@ index 4786ee6014bc0e91ffac613368015ed00522e3f4..1fd6ce053c8e0dabc9c1b1fcb6f53aa4
      private boolean executeCompatCheckTarget(final CommandSender sender, final McVersion running, final McVersion target) {
          final Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
          sender.sendMessage(text("Scanning " + plugins.length + " plugin jar(s) for Minecraft " + target + "...", GRAY));
+diff --git a/src/main/java/com/swag617/spaper/ops/Http.java b/src/main/java/com/swag617/spaper/ops/Http.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3561fa926685f40ad1ac5c02426211c0e71bd866
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/Http.java
+@@ -0,0 +1,48 @@
++package com.swag617.spaper.ops;
++
++import java.io.IOException;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.net.http.HttpTimeoutException;
++import java.time.Duration;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * An HTTP exchange with a deadline on the whole response, body included. {@link HttpRequest#timeout} stops
++ * counting once the headers arrive, so a body that stalls would otherwise hold the update thread forever.
++ */
++@DefaultQualifier(NonNull.class)
++final class Http {
++    private Http() {
++    }
++
++    static <T> HttpResponse<T> send(final HttpClient client, final HttpRequest request, final HttpResponse.BodyHandler<T> handler,
++                                    final Duration deadline) throws IOException {
++        final CompletableFuture<HttpResponse<T>> future = client.sendAsync(request, handler);
++        try {
++            return future.get(deadline.toMillis(), TimeUnit.MILLISECONDS);
++        } catch (final TimeoutException e) {
++            future.cancel(true);
++            throw new IOException("timed out after " + deadline.toSeconds() + " seconds", e);
++        } catch (final InterruptedException e) {
++            future.cancel(true);
++            Thread.currentThread().interrupt();
++            throw new IOException("interrupted", e);
++        } catch (final ExecutionException e) {
++            final Throwable cause = e.getCause();
++            if (cause instanceof HttpTimeoutException) {
++                throw new IOException("timed out", cause);
++            }
++            if (cause instanceof IOException io) {
++                throw io;
++            }
++            throw new IOException(cause == null ? e.toString() : cause.toString(), cause == null ? e : cause);
++        }
++    }
++}
 diff --git a/src/main/java/com/swag617/spaper/ops/ReleaseClient.java b/src/main/java/com/swag617/spaper/ops/ReleaseClient.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ffff75ad8b5a526ed094faddc96ccfaf83d00ce4
+index 0000000000000000000000000000000000000000..0571797fa6fac04108021c44aeab4743ec1f0677
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/ReleaseClient.java
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
@@ -346,7 +400,7 @@ index 0000000000000000000000000000000000000000..ffff75ad8b5a526ed094faddc96ccfaf
 +import java.net.http.HttpClient;
 +import java.net.http.HttpRequest;
 +import java.net.http.HttpResponse;
-+import java.net.http.HttpTimeoutException;
++
 +import java.time.Duration;
 +import java.util.List;
 +import org.checkerframework.checker.nullness.qual.NonNull;
@@ -356,15 +410,23 @@ index 0000000000000000000000000000000000000000..ffff75ad8b5a526ed094faddc96ccfaf
 +@DefaultQualifier(NonNull.class)
 +public final class ReleaseClient {
 +    public static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
++    /** The longest the whole release list may take, body included. */
++    public static final Duration DEADLINE = Duration.ofSeconds(60);
 +
 +    private final URI url;
 +    private final HttpClient client;
 +    private final String userAgent;
++    private final Duration deadline;
 +
 +    public ReleaseClient(final URI url, final HttpClient client, final String userAgent) {
++        this(url, client, userAgent, DEADLINE);
++    }
++
++    public ReleaseClient(final URI url, final HttpClient client, final String userAgent, final Duration deadline) {
 +        this.url = url;
 +        this.client = client;
 +        this.userAgent = userAgent;
++        this.deadline = deadline;
 +    }
 +
 +    public List<SPaperRelease> fetch() throws IOException {
@@ -375,14 +437,7 @@ index 0000000000000000000000000000000000000000..ffff75ad8b5a526ed094faddc96ccfaf
 +            .GET()
 +            .build();
 +        final HttpResponse<String> response;
-+        try {
-+            response = this.client.send(request, HttpResponse.BodyHandlers.ofString());
-+        } catch (final HttpTimeoutException e) {
-+            throw new IOException("timed out", e);
-+        } catch (final InterruptedException e) {
-+            Thread.currentThread().interrupt();
-+            throw new IOException("interrupted", e);
-+        }
++        response = Http.send(this.client, request, HttpResponse.BodyHandlers.ofString(), this.deadline);
 +        if (response.statusCode() != 200) {
 +            throw new IOException("GitHub answered HTTP " + response.statusCode());
 +        }
@@ -593,15 +648,16 @@ index 0000000000000000000000000000000000000000..5552daf2fdb6bc1bfabf1388e790ebc3
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/UpdateMode.java b/src/main/java/com/swag617/spaper/ops/UpdateMode.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ece54f336ac71d5dd28b9a9cfd79871885ac1851
+index 0000000000000000000000000000000000000000..229fb41b593ba3757cd7ecaabf798463a2147e77
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/UpdateMode.java
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,37 @@
 +package com.swag617.spaper.ops;
 +
 +import java.util.Locale;
 +import java.util.Optional;
 +import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
 +import org.checkerframework.framework.qual.DefaultQualifier;
 +
 +/** {@code operations.auto-update.mode}. */
@@ -616,6 +672,17 @@ index 0000000000000000000000000000000000000000..ece54f336ac71d5dd28b9a9cfd798718
 +            case "download" -> Optional.of(DOWNLOAD);
 +            default -> Optional.empty();
 +        };
++    }
++
++    /**
++     * The mode a raw {@code spaper.yml} value asks for. YAML 1.1 reads a bare {@code off} as the boolean false,
++     * so false means off; anything else that isn't one of the three names is empty.
++     */
++    public static Optional<UpdateMode> fromConfig(final @Nullable Object raw) {
++        if (raw instanceof Boolean value) {
++            return value ? Optional.empty() : Optional.of(OFF);
++        }
++        return raw instanceof String text ? parse(text) : Optional.empty();
 +    }
 +
 +    public String label() {
@@ -745,10 +812,10 @@ index 0000000000000000000000000000000000000000..433a506e4d5d75645e05044caadbc7b2
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/ReleaseClientTest.java b/src/test/java/com/swag617/spaper/ops/ReleaseClientTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca961c389b4798c898e1f04458eb0e263098735d
+index 0000000000000000000000000000000000000000..81a594fdf68b9f310e2c0e925381d6b265c05edc
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/ReleaseClientTest.java
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,91 @@
 +package com.swag617.spaper.ops;
 +
 +import com.sun.net.httpserver.HttpServer;
@@ -785,11 +852,38 @@ index 0000000000000000000000000000000000000000..ca961c389b4798c898e1f04458eb0e26
 +        return URI.create("http://127.0.0.1:" + this.server.getAddress().getPort() + "/releases");
 +    }
 +
++    private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
++
 +    @AfterEach
 +    void stop() {
++        this.release.countDown();
 +        if (this.server != null) {
 +            this.server.stop(0);
 +        }
++    }
++
++    @Test
++    void stalledBodyTimesOut() throws IOException {
++        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        this.server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
++        this.server.createContext("/releases", exchange -> {
++            exchange.sendResponseHeaders(200, 1000);
++            final OutputStream out = exchange.getResponseBody();
++            out.write("[{".getBytes(StandardCharsets.UTF_8));
++            out.flush();
++            try {
++                this.release.await(30, java.util.concurrent.TimeUnit.SECONDS);
++            } catch (final InterruptedException e) {
++                Thread.currentThread().interrupt();
++            }
++            exchange.close();
++        });
++        this.server.start();
++        final URI uri = URI.create("http://127.0.0.1:" + this.server.getAddress().getPort() + "/releases");
++        final long start = System.nanoTime();
++        final IOException e = assertThrows(IOException.class, () -> new ReleaseClient(uri, client(), "SPaper/test", Duration.ofSeconds(1)).fetch());
++        assertTrue(e.getMessage().contains("timed out"), e.getMessage());
++        assertTrue(System.nanoTime() - start < 10_000_000_000L);
 +    }
 +
 +    private static HttpClient client() {
@@ -1021,6 +1115,39 @@ index 0000000000000000000000000000000000000000..3276d5c74488abc7fd8c95109fc379b3
 +    @Test
 +    void checkFailed() {
 +        assertEquals("Couldn't check for SPaper updates: timed out. Trying again in 6 hours.", UpdateMessages.checkFailed("timed out"));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateModeTest.java b/src/test/java/com/swag617/spaper/ops/UpdateModeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..218b23cca1c58f7bbc332ce950efff23337d47a8
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/UpdateModeTest.java
+@@ -0,0 +1,27 @@
++package com.swag617.spaper.ops;
++
++import java.util.Optional;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class UpdateModeTest {
++    @Test
++    void unquotedOffInSpaperYmlIsOff() throws Exception {
++        final YamlConfiguration yaml = new YamlConfiguration();
++        yaml.loadFromString("operations:\n  auto-update:\n    mode: off\n");
++        assertEquals("false", yaml.getString("operations.auto-update.mode")); // YAML 1.1 reads a bare off as a boolean
++        assertEquals(Optional.of(UpdateMode.OFF), UpdateMode.fromConfig(yaml.get("operations.auto-update.mode")));
++    }
++
++    @Test
++    void configValues() {
++        assertEquals(Optional.of(UpdateMode.OFF), UpdateMode.fromConfig("off"));
++        assertEquals(Optional.of(UpdateMode.NOTIFY), UpdateMode.fromConfig("notify"));
++        assertEquals(Optional.of(UpdateMode.DOWNLOAD), UpdateMode.fromConfig(" Download "));
++        assertEquals(Optional.empty(), UpdateMode.fromConfig(Boolean.TRUE));
++        assertEquals(Optional.empty(), UpdateMode.fromConfig(3));
++        assertEquals(Optional.empty(), UpdateMode.fromConfig(null));
 +    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/UpdatePolicyTest.java b/src/test/java/com/swag617/spaper/ops/UpdatePolicyTest.java
