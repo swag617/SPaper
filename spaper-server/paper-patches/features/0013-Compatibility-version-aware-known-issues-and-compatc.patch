@@ -1,0 +1,1408 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 01:00:01 -0500
+Subject: [PATCH] Compatibility: version-aware known issues and compatcheck
+ --target
+
+Known issues now say which Minecraft versions they affect (and the last
+plugin version confirmed broken), so plain compatcheck and plugin blame
+only mention issues for the version this server runs, and the list is the
+same on every SPaper line. compatcheck --target <version> checks the
+installed plugins against another Minecraft version, offline: version-
+specific known issues, api-version, and a jar scan for the two shapes
+that broke real plugins on 26.x (a hardcoded version list ending before
+the target in a plugin that reads the server version, and a 1.x-only
+version regex).
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+index 67e87f821853c22a04ee99e029675a39289d3772..61715ac58910322d07248e75df2fe65f1fe145de 100644
+--- a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
++++ b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
+@@ -1,6 +1,7 @@
+ package com.swag617.spaper;
+ 
+ import com.swag617.spaper.compat.CompatKnownIssue;
++import com.swag617.spaper.compat.McVersion;
+ import com.swag617.spaper.compat.CompatKnownIssues;
+ import com.swag617.spaper.diagnostics.Diagnostics;
+ import com.swag617.spaper.diagnostics.DiagnosticsHost;
+@@ -87,7 +88,8 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
+ 
+     @Override
+     public Optional<String> knownIssue(final String pluginName) {
+-        final List<CompatKnownIssue> matches = CompatKnownIssues.matching(pluginName);
++        final Optional<McVersion> running = McVersion.parse(Bukkit.getMinecraftVersion());
++        final List<CompatKnownIssue> matches = running.isEmpty() ? List.of() : CompatKnownIssues.matching(pluginName, running.get());
+         return matches.isEmpty() ? Optional.empty() : Optional.of(matches.get(0).summary());
+     }
+ 
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 9346250af5e13f6a20171312b6a35fa96b240f6c..272e64eff03bdcb8f200c0ef14126d7e7187fd4f 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -5,6 +5,11 @@ import com.swag617.spaper.compat.CompatFinding;
+ import com.swag617.spaper.compat.CompatKnownIssue;
+ import com.swag617.spaper.compat.CompatPluginReport;
+ import com.swag617.spaper.compat.CompatScanner;
++import com.swag617.spaper.compat.McVersion;
++import com.swag617.spaper.compat.PluginTarget;
++import com.swag617.spaper.compat.TargetReport;
++import com.swag617.spaper.compat.TargetScan;
++import com.swag617.spaper.compat.TargetScanner;
+ import com.swag617.spaper.data.Data;
+ import com.swag617.spaper.data.HistoryView;
+ import com.swag617.spaper.diagnostics.BootReport;
+@@ -20,6 +25,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Locale;
+ import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.format.NamedTextColor;
+ import net.minecraft.server.MinecraftServer;
+ import org.bukkit.Bukkit;
+ import org.bukkit.Location;
+@@ -133,6 +139,18 @@ public final class SPaperCommand extends Command {
+             }
+             return completions;
+         }
++        if (args.length == 2 && args[0].equalsIgnoreCase("compatcheck")) {
++            return "--target".startsWith(args[1].toLowerCase(Locale.ROOT)) ? List.of("--target") : Collections.emptyList();
++        }
++        if (args.length == 3 && args[0].equalsIgnoreCase("compatcheck") && args[1].equalsIgnoreCase("--target")) {
++            final List<String> completions = new ArrayList<>(3);
++            for (final String version : List.of("1.21.11", "26.1.2", "26.2")) {
++                if (version.startsWith(args[2])) {
++                    completions.add(version);
++                }
++            }
++            return completions;
++        }
+         if (args.length == 2 && (args[0].equalsIgnoreCase("history") || args[0].equalsIgnoreCase("plugins"))) {
+             final List<String> completions = new ArrayList<>(4);
+             for (final String range : args[0].equalsIgnoreCase("history") ? List.of("1h", "24h", "7d", "30d") : List.of("1m", "15m", "1h")) {
+@@ -167,7 +185,17 @@ public final class SPaperCommand extends Command {
+             if (!testPermission(sender, BASE_PERM + ".compatcheck")) {
+                 return true;
+             }
+-            return this.executeCompatCheck(sender);
++            if (args.length == 1) {
++                return this.executeCompatCheck(sender);
++            }
++            final java.util.Optional<McVersion> target = args.length == 3 && args[1].equalsIgnoreCase("--target")
++                ? McVersion.parse(args[2]) : java.util.Optional.empty();
++            final java.util.Optional<McVersion> running = McVersion.parse(Bukkit.getMinecraftVersion());
++            if (target.isEmpty() || running.isEmpty()) {
++                sender.sendMessage(text("Usage: /spaper compatcheck [--target <version>], e.g. --target 26.2 (release versions only)", RED));
++                return true;
++            }
++            return this.executeCompatCheckTarget(sender, running.get(), target.get());
+         }
+ 
+         if (args[0].equalsIgnoreCase("errors")) {
+@@ -421,11 +449,12 @@ public final class SPaperCommand extends Command {
+         final Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
+         sender.sendMessage(text("Scanning " + plugins.length + " plugin(s) for known compatibility issues...", GRAY));
+ 
++        final McVersion running = McVersion.parse(Bukkit.getMinecraftVersion()).orElseGet(() -> new McVersion(List.of(0, 0)));
+         final MinecraftServer server = MinecraftServer.getServer();
+         final Thread scanThread = new Thread(() -> {
+             final List<CompatPluginReport> reports = new ArrayList<>(plugins.length);
+             for (final Plugin plugin : plugins) {
+-                reports.add(CompatScanner.scanPlugin(plugin));
++                reports.add(CompatScanner.scanPlugin(plugin, running));
+             }
+             server.execute(() -> sendCompatReport(sender, reports));
+         }, "SPaper-CompatCheck");
+@@ -434,6 +463,53 @@ public final class SPaperCommand extends Command {
+         return true;
+     }
+ 
++    /**
++     * {@code compatcheck --target}: plugin names, versions and jar files are captured on the calling
++     * thread; reading jars happens on a background thread, then the reply hops back to the main thread.
++     */
++    private boolean executeCompatCheckTarget(final CommandSender sender, final McVersion running, final McVersion target) {
++        final Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
++        sender.sendMessage(text("Scanning " + plugins.length + " plugin jar(s) for Minecraft " + target + "...", GRAY));
++        final List<String> names = new ArrayList<>(plugins.length);
++        final List<String> versions = new ArrayList<>(plugins.length);
++        final List<java.io.File> jars = new ArrayList<>(plugins.length);
++        for (final Plugin plugin : plugins) {
++            names.add(plugin.getName());
++            versions.add(plugin.getPluginMeta().getVersion());
++            jars.add(CompatScanner.resolveJarFile(plugin));
++        }
++        final MinecraftServer server = MinecraftServer.getServer();
++        final Thread scanThread = new Thread(() -> {
++            final List<PluginTarget> results = new ArrayList<>(names.size());
++            for (int i = 0; i < names.size(); i++) {
++                final java.io.File jar = jars.get(i);
++                final TargetScan scan = jar == null || !jar.isFile()
++                    ? TargetScan.failed("not a plugin jar SPaper can read")
++                    : TargetScanner.scanJar(jar);
++                results.add(new PluginTarget(names.get(i), versions.get(i),
++                    com.swag617.spaper.compat.CompatKnownIssues.matchingTarget(names.get(i), target),
++                    TargetScanner.evaluate(scan, running, target), scan.error()));
++            }
++            final List<String> lines = TargetReport.render(target, running, results, java.util.Map.of(), null);
++            server.execute(() -> sendTargetLines(sender, lines));
++        }, "SPaper-CompatCheck");
++        scanThread.setDaemon(true);
++        scanThread.start();
++        return true;
++    }
++
++    private static void sendTargetLines(final CommandSender sender, final List<String> lines) {
++        for (int i = 0; i < lines.size(); i++) {
++            final String line = lines.get(i);
++            final NamedTextColor color = i == 0 ? GOLD
++                : line.startsWith(" Likely to break") ? RED
++                : line.startsWith(" Worth a look") ? YELLOW
++                : line.contains("nothing found") ? GREEN
++                : GRAY;
++            sender.sendMessage(text(line, color));
++        }
++    }
++
+     private static void sendCompatReport(final CommandSender sender, final List<CompatPluginReport> reports) {
+         sender.sendMessage(text("SPaper Compatibility Check", GOLD));
+ 
+diff --git a/src/main/java/com/swag617/spaper/compat/CompatKnownIssue.java b/src/main/java/com/swag617/spaper/compat/CompatKnownIssue.java
+index c82638b781fe28f515053dfacab8b04436747399..767b66f43a8427339dd8a9d2eeade573cf806f62 100644
+--- a/src/main/java/com/swag617/spaper/compat/CompatKnownIssue.java
++++ b/src/main/java/com/swag617/spaper/compat/CompatKnownIssue.java
+@@ -2,29 +2,47 @@ package com.swag617.spaper.compat;
+ 
+ import java.util.Locale;
+ import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
+ import org.checkerframework.framework.qual.DefaultQualifier;
+ 
+ /**
+  * One hand-curated, previously CONFIRMED compatibility issue for a specific
+  * plugin (matched by a case-insensitive substring of its name), as opposed to
+- * {@link CompatFinding} which is an unconfirmed heuristic bytecode match.
++ * {@link CompatFinding} and {@link TargetFinding}, which are unconfirmed
++ * heuristic bytecode matches.
+  *
+  * <p>New entries belong here only once an issue has actually been observed
+- * against a real plugin (e.g. via a mystery-NPE bug report after a fork
+- * cutover) - never add an entry just because the heuristic scanner in
+- * {@link CompatScanner} flagged something that "looks like" this shape.
+- * Keeping this list hand-maintained and small is intentional: it is the one
+- * bucket a server admin can trust as "this WILL break", not "this might".
++ * against a real plugin - never add an entry just because a heuristic scanner
++ * flagged something that "looks like" this shape. Keeping this list
++ * hand-maintained and small is intentional: it is the one bucket a server admin
++ * can trust as "this WILL break", not "this might".
++ *
++ * @param affects    the Minecraft versions the issue shows up on
++ * @param brokenUpTo the newest plugin version confirmed broken, or null if unknown
++ * @param shim       a version shim verified to make the plugin enable, or null if none is
++ *                   known or a shim would be unsafe
+  */
+ @DefaultQualifier(NonNull.class)
+ public record CompatKnownIssue(
+     String id,
+     String pluginNameContains,
+     String summary,
+-    String detail
++    String detail,
++    String fix,
++    McVersionRange affects,
++    @Nullable String brokenUpTo,
++    @Nullable String shim
+ ) {
+-
+     public boolean matches(final String pluginName) {
+         return pluginName.toLowerCase(Locale.ROOT).contains(this.pluginNameContains.toLowerCase(Locale.ROOT));
+     }
++
++    public boolean appliesTo(final McVersion version) {
++        return this.affects.contains(version);
++    }
++
++    /** True when the installed plugin is newer than the last version confirmed broken. */
++    public boolean newerThanBroken(final String installedVersion) {
++        return this.brokenUpTo != null && PluginVersions.compare(installedVersion, this.brokenUpTo) > 0;
++    }
+ }
+diff --git a/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java b/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
+index 6467f1a65c60c13273a77730a18752dbde928488..964eae91ef9e773c1d701a46a4aec0656c893ce0 100644
+--- a/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
++++ b/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
+@@ -7,12 +7,13 @@ import org.checkerframework.framework.qual.DefaultQualifier;
+ 
+ /**
+  * The curated list backing {@code /spaper compatcheck}'s "known confirmed
+- * issue" bucket. Add new {@link CompatKnownIssue} entries by hand as the
+- * ecosystem turns up more real, confirmed cases - this is deliberately a
+- * plain embedded list rather than a YAML/config resource, since these
+- * entries are developer-authored diagnostic data (not admin-tunable
+- * settings) and adding one is just adding another {@code new CompatKnownIssue(...)}
+- * below.
++ * issue" bucket, identical on every SPaper version line. Each entry says which
++ * Minecraft versions it affects, so a server only hears about issues for the
++ * version it runs (or the version given to {@code --target}). Add new
++ * {@link CompatKnownIssue} entries by hand as the ecosystem turns up more real,
++ * confirmed cases - this is deliberately a plain embedded list rather than a
++ * YAML/config resource, since these entries are developer-authored diagnostic
++ * data, not admin-tunable settings.
+  */
+ @DefaultQualifier(NonNull.class)
+ public final class CompatKnownIssues {
+@@ -25,19 +26,34 @@ public final class CompatKnownIssues {
+             "ItemsAdder bundles a copy of the FastNbt NBT library that determines behavior by calling "
+                 + "Bukkit.getBukkitVersion(), splitting the result on \"-\", and looking up the first token "
+                 + "in a fixed table of known Paper version strings (classic shape: \"<mcVersion>-R0.1-SNAPSHOT\"). "
+-                + "SPaper's own artifact version string doesn't match that shape, so the lookup silently returns "
++                + "A version string that doesn't match that shape makes the lookup silently return "
+                 + "null - no exception at the parse site, it NPEs later wherever the null value is actually used "
+                 + "(observed as a NullPointerException deep in ItemsAdder's obfuscated internals, e.g. "
+                 + "\"itemsadder.m.a.d()\" returning null, which can in turn break dependent plugins like "
+                 + "Econoblocks that fail to enable). SPaper mitigates this at the server-brand level (Brand-Id/"
+-                + "Brand-Name spoofed to \"papermc:paper\"/\"Paper\", and the API version string forced back to "
++                + "Brand-Name reported as \"papermc:paper\"/\"Paper\", and the API version string kept in "
+                 + "the classic \"<mcVersion>-R0.1-SNAPSHOT\" shape) - if this issue is still flagged after that "
+                 + "mitigation, the plugin's bundled library may be reading version info some other way, or the "
+-                + "mitigation itself may need re-verifying against the installed ItemsAdder build. "
+-                + "On 26.2 specifically: even with the classic version string, FastNbt only recognizes 26.2 from "
+-                + "1.4.22 onward - ItemsAdder 4.0.16 loads FastNbt 1.4.16 (table ends at 1.21.11) and fails to "
+-                + "enable the same way it would on vanilla Paper 26.2. Update ItemsAdder to a build that ships "
+-                + "FastNbt 1.4.22 or newer."
++                + "mitigation itself may need re-verifying against the installed ItemsAdder build.",
++            "SPaper already works around this by reporting Paper's brand and the classic version string; "
++                + "if ItemsAdder still fails to enable, update it.",
++            McVersionRange.all(),
++            null,
++            null
++        ),
++        new CompatKnownIssue(
++            "itemsadder-fastnbt-26-2",
++            "ItemsAdder",
++            "Bundled FastNbt doesn't recognize 26.2 before FastNbt 1.4.22",
++            "Even with the classic version string, FastNbt only recognizes 26.2 from 1.4.22 onward. "
++                + "ItemsAdder 4.0.16 loads FastNbt 1.4.16, whose version table ends at 1.21.11, and fails to "
++                + "enable the same way it would on vanilla Paper 26.2. Plugins that hook ItemsAdder events lose "
++                + "those hooks as a result. A version shim is not suggested: FastNbt would then read and write "
++                + "item data in an older format.",
++            "Update ItemsAdder to a build that ships FastNbt 1.4.22 or newer.",
++            McVersionRange.from("26.2"),
++            "4.0.16",
++            null
+         ),
+         new CompatKnownIssue(
+             "advancedchests-xseries-version-regex",
+@@ -46,9 +62,11 @@ public final class CompatKnownIssues {
+             "AdvancedChests (confirmed on 45.2) bundles an XSeries copy whose XMaterial$Data parses "
+                 + "Bukkit.getVersion() with the regex \"MC: \\d\\.(\\d+)\", which only matches 1.x versions. On "
+                 + "any 26.x server - vanilla Paper included - the \"(MC: 26.x)\" suffix doesn't match, XMaterial's "
+-                + "static init throws \"Failed to parse server version\", and the plugin fails to enable. Not "
+-                + "something SPaper can shim without misreporting the Minecraft version; update AdvancedChests to "
+-                + "a release with a newer XSeries."
++                + "static init throws \"Failed to parse server version\", and the plugin fails to enable.",
++            "Update AdvancedChests to a release with a newer XSeries.",
++            McVersionRange.from("26.1"),
++            "45.2",
++            null
+         ),
+         new CompatKnownIssue(
+             "inventoryrollbackplus-mcversion-table",
+@@ -56,18 +74,36 @@ public final class CompatKnownIssues {
+             "Hardcoded version table doesn't include 26.2",
+             "InventoryRollbackPlus (confirmed on 1.8.3) maps the server version through a fixed MCVersion enum "
+                 + "that ends at v26_1_2. On 26.2 the lookup returns null and onEnable NPEs on "
+-                + "\"mcVersion.toBukkitVersion()\" - the same on vanilla Paper 26.2. Works on 1.21.11 and 26.1.2; "
+-                + "update to a release that adds 26.2."
++                + "\"mcVersion.toBukkitVersion()\" - the same on vanilla Paper 26.2. Works on 1.21.11 and 26.1.2.",
++            "Update InventoryRollbackPlus to a release that adds 26.2.",
++            McVersionRange.from("26.2"),
++            "1.8.3",
++            null
+         )
+     );
+ 
+     private CompatKnownIssues() {
+     }
+ 
+-    public static List<CompatKnownIssue> matching(final String pluginName) {
++    /** Known issues for this plugin that show up on the given Minecraft version. */
++    public static List<CompatKnownIssue> matching(final String pluginName, final McVersion version) {
+         final List<CompatKnownIssue> matches = new ArrayList<>();
+         for (final CompatKnownIssue issue : ALL) {
+-            if (issue.matches(pluginName)) {
++            if (issue.matches(pluginName) && issue.appliesTo(version)) {
++                matches.add(issue);
++            }
++        }
++        return matches;
++    }
++
++    /**
++     * Known issues that are specific to the target version: {@link #matching} minus issues that
++     * affect every version, which say nothing about an upgrade (plain compatcheck shows those).
++     */
++    public static List<CompatKnownIssue> matchingTarget(final String pluginName, final McVersion target) {
++        final List<CompatKnownIssue> matches = new ArrayList<>();
++        for (final CompatKnownIssue issue : matching(pluginName, target)) {
++            if (!issue.affects().equals(McVersionRange.all())) {
+                 matches.add(issue);
+             }
+         }
+diff --git a/src/main/java/com/swag617/spaper/compat/CompatScanner.java b/src/main/java/com/swag617/spaper/compat/CompatScanner.java
+index dd0cf2e4e6f7957ee1f48b9d11c5dde1ae3764bb..3adf70722c6c3aa9b5f9516d6228ff2e9e10bdbc 100644
+--- a/src/main/java/com/swag617/spaper/compat/CompatScanner.java
++++ b/src/main/java/com/swag617/spaper/compat/CompatScanner.java
+@@ -85,9 +85,9 @@ public final class CompatScanner {
+      * also a plain field read) before doing pure file I/O / bytecode parsing -
+      * no other Bukkit API is touched.
+      */
+-    public static CompatPluginReport scanPlugin(final Plugin plugin) {
++    public static CompatPluginReport scanPlugin(final Plugin plugin, final McVersion running) {
+         final String name = plugin.getName();
+-        final List<CompatKnownIssue> confirmed = CompatKnownIssues.matching(name);
++        final List<CompatKnownIssue> confirmed = CompatKnownIssues.matching(name, running);
+ 
+         final File jarFile = resolveJarFile(plugin);
+         if (jarFile == null || !jarFile.isFile()) {
+@@ -102,7 +102,8 @@ public final class CompatScanner {
+         }
+     }
+ 
+-    private static @Nullable File resolveJarFile(final Plugin plugin) {
++    /** The plugin's jar, or null if it is not a JavaPlugin or reflection fails. Plain field reads only. */
++    public static @Nullable File resolveJarFile(final Plugin plugin) {
+         if (!(plugin instanceof JavaPlugin javaPlugin)) {
+             return null;
+         }
+diff --git a/src/main/java/com/swag617/spaper/compat/McVersion.java b/src/main/java/com/swag617/spaper/compat/McVersion.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b369c16eabba28c2c85c06ef4663aa612a13d0b1
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/McVersion.java
+@@ -0,0 +1,57 @@
++package com.swag617.spaper.compat;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import java.util.regex.Pattern;
++import java.util.stream.Collectors;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * A Minecraft release version such as {@code 1.21.11}, {@code 1.21} or {@code 26.2}, compared
++ * numerically part by part (a missing part counts as 0, so {@code 1.21} and {@code 1.21.0} compare
++ * equal). Snapshots, pre-releases and anything else are rejected.
++ */
++@DefaultQualifier(NonNull.class)
++public record McVersion(List<Integer> parts) implements Comparable<McVersion> {
++    private static final Pattern RELEASE = Pattern.compile("^\\d{1,3}(\\.\\d{1,3}){1,2}$");
++
++    public McVersion {
++        parts = List.copyOf(parts);
++    }
++
++    public static Optional<McVersion> parse(final String text) {
++        final String trimmed = text.trim();
++        if (!RELEASE.matcher(trimmed).matches()) {
++            return Optional.empty();
++        }
++        final List<Integer> parts = new ArrayList<>(3);
++        for (final String part : trimmed.split("\\.")) {
++            parts.add(Integer.parseInt(part));
++        }
++        return Optional.of(new McVersion(parts));
++    }
++
++    public int major() {
++        return this.parts.get(0);
++    }
++
++    @Override
++    public int compareTo(final McVersion other) {
++        final int length = Math.max(this.parts.size(), other.parts.size());
++        for (int i = 0; i < length; i++) {
++            final int a = i < this.parts.size() ? this.parts.get(i) : 0;
++            final int b = i < other.parts.size() ? other.parts.get(i) : 0;
++            if (a != b) {
++                return Integer.compare(a, b);
++            }
++        }
++        return 0;
++    }
++
++    @Override
++    public String toString() {
++        return this.parts.stream().map(String::valueOf).collect(Collectors.joining("."));
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/McVersionRange.java b/src/main/java/com/swag617/spaper/compat/McVersionRange.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5877d1912d44e300cc3b64846537058fc5aa83d
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/McVersionRange.java
+@@ -0,0 +1,37 @@
++package com.swag617.spaper.compat;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Minecraft versions from {@code from} (inclusive) up to {@code until} (exclusive); null means unbounded. */
++@DefaultQualifier(NonNull.class)
++public record McVersionRange(@Nullable McVersion from, @Nullable McVersion until) {
++    private static final McVersionRange ALL = new McVersionRange(null, null);
++
++    public static McVersionRange all() {
++        return ALL;
++    }
++
++    public static McVersionRange from(final String version) {
++        return new McVersionRange(McVersion.parse(version).orElseThrow(() -> new IllegalArgumentException(version)), null);
++    }
++
++    public boolean contains(final McVersion version) {
++        return (this.from == null || version.compareTo(this.from) >= 0)
++            && (this.until == null || version.compareTo(this.until) < 0);
++    }
++
++    public String describe() {
++        if (this.from == null && this.until == null) {
++            return "all versions";
++        }
++        if (this.until == null) {
++            return this.from + " and newer";
++        }
++        if (this.from == null) {
++            return "versions before " + this.until;
++        }
++        return this.from + " up to (not including) " + this.until;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/PluginTarget.java b/src/main/java/com/swag617/spaper/compat/PluginTarget.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1922191f65ab8d49eb245c34005ce9e39436f669
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/PluginTarget.java
+@@ -0,0 +1,29 @@
++package com.swag617.spaper.compat;
++
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Everything {@code compatcheck --target} found for one plugin. */
++@DefaultQualifier(NonNull.class)
++public record PluginTarget(
++    String name,
++    String version,
++    List<CompatKnownIssue> issues,
++    List<TargetFinding> findings,
++    @Nullable String error
++) {
++    public PluginTarget {
++        issues = List.copyOf(issues);
++        findings = List.copyOf(findings);
++    }
++
++    public boolean likelyBreaks() {
++        return !this.issues.isEmpty() || this.findings.stream().anyMatch(TargetFinding::likelyBreaks);
++    }
++
++    public boolean worthALook() {
++        return !this.likelyBreaks() && (!this.findings.isEmpty() || this.error != null);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/PluginVersions.java b/src/main/java/com/swag617/spaper/compat/PluginVersions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..df6c4be151c3011165462f34afd4a97013b0b1a9
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/PluginVersions.java
+@@ -0,0 +1,50 @@
++package com.swag617.spaper.compat;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Lenient comparison of plugin version strings: compares the dotted numbers at the start of each
++ * (after an optional leading "v"), ignoring suffixes such as "-beta" or "-SNAPSHOT". Good enough to
++ * say "newer than the last version confirmed broken", never used to claim a plugin is fixed.
++ */
++@DefaultQualifier(NonNull.class)
++public final class PluginVersions {
++    private static final Pattern LEADING_NUMBERS = Pattern.compile("^[vV]?(\\d+(?:\\.\\d+)*)");
++
++    private PluginVersions() {
++    }
++
++    public static int compare(final String a, final String b) {
++        final List<Long> left = numbers(a);
++        final List<Long> right = numbers(b);
++        final int length = Math.max(left.size(), right.size());
++        for (int i = 0; i < length; i++) {
++            final long x = i < left.size() ? left.get(i) : 0L;
++            final long y = i < right.size() ? right.get(i) : 0L;
++            if (x != y) {
++                return Long.compare(x, y);
++            }
++        }
++        return 0;
++    }
++
++    private static List<Long> numbers(final String version) {
++        final List<Long> out = new ArrayList<>();
++        final Matcher matcher = LEADING_NUMBERS.matcher(version.trim());
++        if (matcher.find()) {
++            for (final String part : matcher.group(1).split("\\.")) {
++                try {
++                    out.add(Long.parseLong(part));
++                } catch (final NumberFormatException e) {
++                    out.add(Long.MAX_VALUE);
++                }
++            }
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/TargetFinding.java b/src/main/java/com/swag617/spaper/compat/TargetFinding.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e43959392c7d37abfc1a8e712550d197b24f38ed
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/TargetFinding.java
+@@ -0,0 +1,25 @@
++package com.swag617.spaper.compat;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * One reason a plugin may break on a target Minecraft version, found by {@link TargetScanner}.
++ * {@link Kind#API_VERSION} is certain (the plugin declares it); the other kinds are heuristics.
++ */
++@DefaultQualifier(NonNull.class)
++public record TargetFinding(Kind kind, @Nullable String className, String message) {
++    public enum Kind {
++        /** plugin.yml api-version is newer than the target, so the target refuses to load it. */
++        API_VERSION,
++        /** A hardcoded list of Minecraft versions that ends before the target. */
++        VERSION_LIST,
++        /** A version-parsing pattern that only matches 1.x versions. */
++        ONE_X_PATTERN
++    }
++
++    public boolean likelyBreaks() {
++        return this.kind == Kind.API_VERSION;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/TargetReport.java b/src/main/java/com/swag617/spaper/compat/TargetReport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c91dbbe0103b47c7ec7335013298a90229652cc1
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/TargetReport.java
+@@ -0,0 +1,88 @@
++package com.swag617.spaper.compat;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Renders {@code compatcheck --target} results as plain lines. */
++@DefaultQualifier(NonNull.class)
++public final class TargetReport {
++    private TargetReport() {
++    }
++
++    public static List<String> render(
++        final McVersion target,
++        final McVersion running,
++        final List<PluginTarget> plugins,
++        final Map<String, String> activeShims,
++        final @Nullable String serverJarLine
++    ) {
++        final List<String> out = new ArrayList<>();
++        out.add("Checking " + plugins.size() + " " + plural(plugins.size(), "plugin") + " against Minecraft " + target
++            + " (this server runs " + running + ").");
++        out.add("Offline check: known issues and jar patterns only; it can't prove a plugin works.");
++        if (serverJarLine != null) {
++            out.add(serverJarLine);
++        }
++
++        final List<PluginTarget> likely = plugins.stream().filter(PluginTarget::likelyBreaks).toList();
++        final List<PluginTarget> look = plugins.stream().filter(PluginTarget::worthALook).toList();
++        if (!likely.isEmpty()) {
++            out.add(" Likely to break (" + likely.size() + "):");
++            for (final PluginTarget plugin : likely) {
++                for (final CompatKnownIssue issue : plugin.issues()) {
++                    out.add("  " + plugin.name() + " " + plugin.version() + ": [KNOWN ISSUE] " + issue.summary()
++                        + " (" + issue.affects().describe() + ")");
++                    if (issue.newerThanBroken(plugin.version())) {
++                        out.add("    confirmed broken up to " + issue.brokenUpTo() + "; you have " + plugin.version()
++                            + ", which may include a fix.");
++                    }
++                    out.add("    Fix: " + issue.fix());
++                    if (issue.shim() != null) {
++                        out.add("    Or, at your own risk, add under compatibility.version-shims in spaper.yml:  "
++                            + plugin.name() + ": \"" + issue.shim() + "\"");
++                    }
++                }
++                for (final TargetFinding finding : plugin.findings()) {
++                    if (finding.likelyBreaks()) {
++                        out.add("  " + plugin.name() + " " + plugin.version() + ": " + finding.message());
++                    }
++                }
++            }
++        }
++        if (!look.isEmpty()) {
++            out.add(" Worth a look (" + look.size() + "):");
++            for (final PluginTarget plugin : look) {
++                if (plugin.error() != null) {
++                    out.add("  " + plugin.name() + " " + plugin.version() + ": couldn't read the jar (" + plugin.error() + ")");
++                }
++                for (final TargetFinding finding : plugin.findings()) {
++                    out.add("  " + plugin.name() + " " + plugin.version() + ": " + finding.message()
++                        + (finding.className() == null ? "" : " (" + finding.className() + ")"));
++                }
++            }
++        }
++        out.add(shimsLine(activeShims));
++        final long clean = plugins.size() - likely.size() - look.size();
++        if (clean > 0) {
++            out.add(clean + " " + plural(clean, "plugin") + ": nothing found for " + target + ".");
++        }
++        return out;
++    }
++
++    public static String shimsLine(final Map<String, String> activeShims) {
++        if (activeShims.isEmpty()) {
++            return "Active version shims: none";
++        }
++        final List<String> parts = new ArrayList<>();
++        activeShims.forEach((plugin, version) -> parts.add(plugin + " is told " + version));
++        return "Active version shims: " + String.join(", ", parts);
++    }
++
++    private static String plural(final long n, final String word) {
++        return n == 1 ? word : word + "s";
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/TargetScan.java b/src/main/java/com/swag617/spaper/compat/TargetScan.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8857e3c2e698b49b91036f278be4a7c39583f050
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/TargetScan.java
+@@ -0,0 +1,32 @@
++package com.swag617.spaper.compat;
++
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * What {@link TargetScanner#scanJar} read from one plugin jar; version-independent, so one scan can
++ * be evaluated against any target. {@code error} is set when the jar itself could not be read.
++ */
++@DefaultQualifier(NonNull.class)
++public record TargetScan(
++    @Nullable McVersion apiVersion,
++    boolean readsServerVersion,
++    List<VersionList> versionLists,
++    List<String> oneXPatternClasses,
++    @Nullable String error
++) {
++    public TargetScan {
++        versionLists = List.copyOf(versionLists);
++        oneXPatternClasses = List.copyOf(oneXPatternClasses);
++    }
++
++    public static TargetScan failed(final String error) {
++        return new TargetScan(null, false, List.of(), List.of(), error);
++    }
++
++    /** A class holding at least three distinct Minecraft versions; {@code newest} is the highest. */
++    public record VersionList(String className, McVersion newest, int size) {
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/TargetScanner.java b/src/main/java/com/swag617/spaper/compat/TargetScanner.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..609713a052cd877ba4f710aa45717dd01108f534
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/TargetScanner.java
+@@ -0,0 +1,206 @@
++package com.swag617.spaper.compat;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Enumeration;
++import java.util.List;
++import java.util.Optional;
++import java.util.TreeSet;
++import java.util.jar.JarEntry;
++import java.util.jar.JarFile;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++import org.objectweb.asm.ClassReader;
++import org.objectweb.asm.ClassVisitor;
++import org.objectweb.asm.FieldVisitor;
++import org.objectweb.asm.MethodVisitor;
++import org.objectweb.asm.Opcodes;
++
++/**
++ * Backs {@code /spaper compatcheck --target}: an offline, best-effort scan of a plugin jar for the
++ * three shapes that broke real plugins on a Minecraft upgrade.
++ * <ul>
++ *   <li>A hardcoded list of Minecraft versions that ends before the target, in a plugin that reads
++ *   the server version (InventoryRollbackPlus's MCVersion enum, FastNbt's version table).</li>
++ *   <li>A version-parsing pattern that only matches 1.x versions (AdvancedChests' bundled XSeries,
++ *   {@code "MC: \d\.(\d+)"}).</li>
++ *   <li>A declared {@code api-version} newer than the target.</li>
++ * </ul>
++ * Like {@link CompatScanner}, this reads constant pools and member names only; it is not data-flow
++ * analysis, and its version-list and pattern results are reported as "worth a look", never as
++ * certain.
++ */
++@DefaultQualifier(NonNull.class)
++public final class TargetScanner {
++    /** Java Edition 1.7 to 1.21 (optionally with a patch number), or a year-style 26.x and later; 1.22+ are Bedrock. */
++    private static final Pattern DOTTED = Pattern.compile(
++        "^(1\\.(?:[7-9]|1\\d|2[01])(?:\\.\\d{1,2})?|(?:2[6-9]|[3-9]\\d)\\.\\d{1,2}(?:\\.\\d{1,2})?)$");
++    /** Underscore forms such as {@code 1_21_4}, {@code v26_1_2} or {@code V1_21_11}; NMS {@code _R3} forms never match. */
++    private static final Pattern UNDERSCORED = Pattern.compile(
++        "^[vV]?(1_(?:[7-9]|1\\d|2[01])(?:_\\d{1,2})?|(?:2[6-9]|[3-9]\\d)_\\d{1,2}(?:_\\d{1,2})?)$");
++    private static final Pattern API_VERSION = Pattern.compile("(?m)^api-version:\\s*['\"]?([0-9][0-9.]*)['\"]?\\s*$");
++    private static final int MIN_LIST_SIZE = 3;
++
++    private TargetScanner() {
++    }
++
++    /** Reads the jar once; never throws. */
++    public static TargetScan scanJar(final File jarFile) {
++        try (JarFile jar = new JarFile(jarFile)) {
++            McVersion apiVersion = readApiVersion(jar, "paper-plugin.yml");
++            if (apiVersion == null) {
++                apiVersion = readApiVersion(jar, "plugin.yml");
++            }
++            boolean readsVersion = false;
++            final List<TargetScan.VersionList> lists = new ArrayList<>();
++            final List<String> oneX = new ArrayList<>();
++            final Enumeration<JarEntry> entries = jar.entries();
++            while (entries.hasMoreElements()) {
++                final JarEntry entry = entries.nextElement();
++                if (entry.isDirectory() || !entry.getName().endsWith(".class")) {
++                    continue;
++                }
++                final ClassFacts facts;
++                try {
++                    facts = new ClassFacts(entry.getName());
++                    new ClassReader(jar.getInputStream(entry).readAllBytes()).accept(facts, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
++                } catch (final RuntimeException | IOException e) {
++                    continue; // one unreadable class never sinks the plugin's scan
++                }
++                readsVersion |= facts.readsVersion;
++                if (facts.versions.size() >= MIN_LIST_SIZE) {
++                    lists.add(new TargetScan.VersionList(facts.className, facts.versions.last(), facts.versions.size()));
++                }
++                if (facts.oneXPattern) {
++                    oneX.add(facts.className);
++                }
++            }
++            return new TargetScan(apiVersion, readsVersion, lists, oneX, null);
++        } catch (final IOException | RuntimeException e) {
++            return TargetScan.failed(String.valueOf(e.getMessage()));
++        }
++    }
++
++    /** The target-specific findings for one scanned plugin, at most one per kind. */
++    public static List<TargetFinding> evaluate(final TargetScan scan, final McVersion running, final McVersion target) {
++        final List<TargetFinding> out = new ArrayList<>(3);
++        if (scan.error() != null) {
++            return out;
++        }
++        if (scan.apiVersion() != null && scan.apiVersion().compareTo(target) > 0) {
++            out.add(new TargetFinding(TargetFinding.Kind.API_VERSION, null,
++                "will not load on " + target + ": it requires at least " + scan.apiVersion() + " (api-version)"));
++        }
++        if (scan.readsServerVersion()) {
++            TargetScan.VersionList best = null;
++            for (final TargetScan.VersionList list : scan.versionLists()) {
++                // Lists already older than the running version are skipped: the plugin evidently copes.
++                if (list.newest().compareTo(running) >= 0 && list.newest().compareTo(target) < 0
++                    && (best == null || list.newest().compareTo(best.newest()) > 0)) {
++                    best = list;
++                }
++            }
++            if (best != null) {
++                out.add(new TargetFinding(TargetFinding.Kind.VERSION_LIST, best.className(),
++                    "its list of " + best.size() + " Minecraft versions ends at " + best.newest()
++                        + ", so it may not recognize " + target));
++            }
++        }
++        if (running.major() == 1 && target.major() != 1 && !scan.oneXPatternClasses().isEmpty()) {
++            out.add(new TargetFinding(TargetFinding.Kind.ONE_X_PATTERN, scan.oneXPatternClasses().get(0),
++                "parses the server version with a pattern that only matches 1.x versions, so it may fail on " + target));
++        }
++        return out;
++    }
++
++    private static @Nullable McVersion readApiVersion(final JarFile jar, final String name) throws IOException {
++        final JarEntry entry = jar.getJarEntry(name);
++        if (entry == null) {
++            return null;
++        }
++        final String yml = new String(jar.getInputStream(entry).readAllBytes(), StandardCharsets.UTF_8);
++        final Matcher matcher = API_VERSION.matcher(yml);
++        return matcher.find() ? McVersion.parse(matcher.group(1)).orElse(null) : null;
++    }
++
++    static Optional<McVersion> versionFromToken(final String token) {
++        if (DOTTED.matcher(token).matches()) {
++            return McVersion.parse(token);
++        }
++        final Matcher matcher = UNDERSCORED.matcher(token);
++        if (matcher.matches()) {
++            return McVersion.parse(matcher.group(1).replace('_', '.'));
++        }
++        return Optional.empty();
++    }
++
++    static boolean isOneXPattern(final String literal) {
++        return literal.contains("MC: \\d\\.") || literal.contains("MC: 1\\.")
++            || (literal.startsWith("1\\.") && literal.contains("\\d"));
++    }
++
++    private static boolean isVersionRead(final String owner, final String name) {
++        return switch (name) {
++            case "getBukkitVersion", "getMinecraftVersion", "minecraftVersionId" -> true;
++            case "getVersion" -> "org/bukkit/Bukkit".equals(owner) || "org/bukkit/Server".equals(owner);
++            default -> false;
++        };
++    }
++
++    private static final class ClassFacts extends ClassVisitor {
++        final String className;
++        final TreeSet<McVersion> versions = new TreeSet<>();
++        boolean readsVersion;
++        boolean oneXPattern;
++
++        ClassFacts(final String entryName) {
++            super(Opcodes.ASM9);
++            this.className = entryName.substring(0, entryName.length() - ".class".length()).replace('/', '.');
++        }
++
++        private void literal(final String value) {
++            versionFromToken(value).ifPresent(this.versions::add);
++            if (isOneXPattern(value)) {
++                this.oneXPattern = true;
++            }
++        }
++
++        @Override
++        public FieldVisitor visitField(final int access, final String name, final String descriptor,
++                                       final @Nullable String signature, final @Nullable Object value) {
++            if ((access & Opcodes.ACC_ENUM) != 0) {
++                versionFromToken(name).ifPresent(this.versions::add);
++            }
++            if (value instanceof String s) {
++                this.literal(s);
++            }
++            return null;
++        }
++
++        @Override
++        public MethodVisitor visitMethod(final int access, final String name, final String descriptor,
++                                         final @Nullable String signature, final String @Nullable [] exceptions) {
++            return new MethodVisitor(Opcodes.ASM9) {
++                @Override
++                public void visitLdcInsn(final Object value) {
++                    if (value instanceof String s) {
++                        ClassFacts.this.literal(s);
++                    }
++                }
++
++                @Override
++                public void visitMethodInsn(final int opcode, final String owner, final String name,
++                                            final String descriptor, final boolean isInterface) {
++                    if (isVersionRead(owner, name)) {
++                        ClassFacts.this.readsVersion = true;
++                    }
++                }
++            };
++        }
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/CompatKnownIssuesTest.java b/src/test/java/com/swag617/spaper/compat/CompatKnownIssuesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..759064a22d457b56d5d7bf8b8964a943be8336bc
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/CompatKnownIssuesTest.java
+@@ -0,0 +1,66 @@
++package com.swag617.spaper.compat;
++
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class CompatKnownIssuesTest {
++    private static McVersion v(final String s) {
++        return McVersion.parse(s).orElseThrow();
++    }
++
++    private static List<String> ids(final String plugin, final String version) {
++        return CompatKnownIssues.matching(plugin, v(version)).stream().map(CompatKnownIssue::id).toList();
++    }
++
++    @Test
++    void inventoryRollbackPlusOnlyFrom262() {
++        assertEquals(List.of("inventoryrollbackplus-mcversion-table"), ids("InventoryRollbackPlus", "26.2"));
++        assertTrue(ids("InventoryRollbackPlus", "26.1.2").isEmpty());
++        assertTrue(ids("InventoryRollbackPlus", "1.21.11").isEmpty());
++    }
++
++    @Test
++    void advancedChestsFrom261() {
++        assertEquals(List.of("advancedchests-xseries-version-regex"), ids("AdvancedChests", "26.1.2"));
++        assertEquals(List.of("advancedchests-xseries-version-regex"), ids("AdvancedChests", "26.2"));
++        assertTrue(ids("AdvancedChests", "1.21.11").isEmpty());
++    }
++
++    @Test
++    void itemsAdderVersionSniffEverywhereAndFastNbtFrom262() {
++        assertEquals(List.of("itemsadder-fastnbt-version-sniff"), ids("ItemsAdder", "1.21.11"));
++        assertEquals(List.of("itemsadder-fastnbt-version-sniff", "itemsadder-fastnbt-26-2"), ids("ItemsAdder", "26.2"));
++    }
++
++    @Test
++    void targetModeSkipsAllVersionIssues() {
++        assertEquals(List.of("itemsadder-fastnbt-26-2"),
++            CompatKnownIssues.matchingTarget("ItemsAdder", v("26.2")).stream().map(CompatKnownIssue::id).toList());
++        assertTrue(CompatKnownIssues.matchingTarget("ItemsAdder", v("1.21.11")).isEmpty());
++    }
++
++    @Test
++    void matchingIsCaseInsensitive() {
++        assertEquals(1, ids("advancedchests", "26.2").size());
++    }
++
++    @Test
++    void newerThanBroken() {
++        final CompatKnownIssue issue = CompatKnownIssues.matching("AdvancedChests", v("26.2")).get(0);
++        assertEquals("45.2", issue.brokenUpTo());
++        assertTrue(issue.newerThanBroken("46.0"));
++        assertFalse(issue.newerThanBroken("45.2"));
++        assertFalse(issue.newerThanBroken("44"));
++    }
++
++    @Test
++    void everyEntryHasAFix() {
++        for (final CompatKnownIssue issue : CompatKnownIssues.ALL) {
++            assertFalse(issue.fix().isBlank(), issue.id());
++        }
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/McVersionRangeTest.java b/src/test/java/com/swag617/spaper/compat/McVersionRangeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac869f8ad25be17486c6a0cb21ea937bc98a8d54
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/McVersionRangeTest.java
+@@ -0,0 +1,29 @@
++package com.swag617.spaper.compat;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class McVersionRangeTest {
++    private static McVersion v(final String s) {
++        return McVersion.parse(s).orElseThrow();
++    }
++
++    @Test
++    void fromIsInclusiveAndOpenEnded() {
++        final McVersionRange range = McVersionRange.from("26.2");
++        assertTrue(range.contains(v("26.2")));
++        assertTrue(range.contains(v("26.3")));
++        assertFalse(range.contains(v("26.1.2")));
++        assertEquals("26.2 and newer", range.describe());
++    }
++
++    @Test
++    void allContainsEverything() {
++        assertTrue(McVersionRange.all().contains(v("1.8")));
++        assertTrue(McVersionRange.all().contains(v("26.2")));
++        assertEquals("all versions", McVersionRange.all().describe());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/McVersionTest.java b/src/test/java/com/swag617/spaper/compat/McVersionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f4b399637f6b7d679424dffb94ae0b1c86f7d9b
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/McVersionTest.java
+@@ -0,0 +1,31 @@
++package com.swag617.spaper.compat;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class McVersionTest {
++    private static McVersion v(final String s) {
++        return McVersion.parse(s).orElseThrow();
++    }
++
++    @Test
++    void parsesAndCompares() {
++        assertTrue(v("1.21.11").compareTo(v("1.21.4")) > 0);
++        assertTrue(v("26.2").compareTo(v("1.21.11")) > 0);
++        assertTrue(v("26.1.2").compareTo(v("26.2")) < 0);
++        assertEquals(0, v("1.21").compareTo(v("1.21.0")));
++        assertEquals(26, v("26.2").major());
++        assertEquals("26.1.2", v("26.1.2").toString());
++    }
++
++    @Test
++    void rejectsNonRelease() {
++        assertTrue(McVersion.parse("26.3-snapshot-1").isEmpty());
++        assertTrue(McVersion.parse("abc").isEmpty());
++        assertTrue(McVersion.parse("").isEmpty());
++        assertTrue(McVersion.parse("1.").isEmpty());
++        assertTrue(McVersion.parse("26").isEmpty());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/PluginVersionsTest.java b/src/test/java/com/swag617/spaper/compat/PluginVersionsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4010dece343067b34b6ea1baec3e944bd5b50e3a
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/PluginVersionsTest.java
+@@ -0,0 +1,22 @@
++package com.swag617.spaper.compat;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class PluginVersionsTest {
++    @Test
++    void comparesNumerically() {
++        assertTrue(PluginVersions.compare("45.2", "46.0") < 0);
++        assertTrue(PluginVersions.compare("4.0.16", "4.0.17") < 0);
++        assertTrue(PluginVersions.compare("1.10", "1.9") > 0);
++    }
++
++    @Test
++    void ignoresPrefixesAndSuffixes() {
++        assertEquals(0, PluginVersions.compare("v1.8.3", "1.8.3"));
++        assertEquals(0, PluginVersions.compare("4.0.16-beta", "4.0.16"));
++        assertEquals(0, PluginVersions.compare("1.8", "1.8.0"));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/TargetReportTest.java b/src/test/java/com/swag617/spaper/compat/TargetReportTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..66ae2fbcafc7397a4e939a29347b272fd9374925
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/TargetReportTest.java
+@@ -0,0 +1,67 @@
++package com.swag617.spaper.compat;
++
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class TargetReportTest {
++    private static final McVersion TARGET = McVersion.parse("26.2").orElseThrow();
++    private static final McVersion RUNNING = McVersion.parse("1.21.11").orElseThrow();
++
++    private static String render(final List<PluginTarget> plugins, final Map<String, String> shims) {
++        return String.join("\n", TargetReport.render(TARGET, RUNNING, plugins, shims, "Server jar: OK"));
++    }
++
++    private static List<PluginTarget> sample(final String advancedChestsVersion) {
++        return List.of(
++            new PluginTarget("AdvancedChests", advancedChestsVersion, CompatKnownIssues.matching("AdvancedChests", TARGET), List.of(), null),
++            new PluginTarget("Some", "2.3", List.of(), List.of(new TargetFinding(TargetFinding.Kind.VERSION_LIST, "com.x.Table", "its version list ends at 1.21.11, so it may not recognize 26.2")), null),
++            new PluginTarget("Clean", "1.0", List.of(), List.of(), null),
++            new PluginTarget("Clean2", "1.0", List.of(), List.of(), null)
++        );
++    }
++
++    @Test
++    void groupsLikelyAndWorthALook() {
++        final String out = render(sample("45.2"), Map.of());
++        assertTrue(out.contains("Checking 4 plugins against Minecraft 26.2 (this server runs 1.21.11)"), out);
++        assertTrue(out.contains("Server jar: OK"), out);
++        assertTrue(out.contains("Likely to break (1):"), out);
++        assertTrue(out.contains("Worth a look (1):"), out);
++        assertTrue(out.contains("com.x.Table"), out);
++        assertTrue(out.indexOf("Likely to break") < out.indexOf("Worth a look"), out);
++    }
++
++    @Test
++    void knownIssueNewerThanBrokenWording() {
++        final String out = render(sample("46.0"), Map.of());
++        assertTrue(out.contains("confirmed broken up to 45.2; you have 46.0"), out);
++    }
++
++    @Test
++    void nothingFoundCount() {
++        assertTrue(render(sample("45.2"), Map.of()).contains("2 plugins: nothing found for 26.2."));
++    }
++
++    @Test
++    void activeShimsListed() {
++        assertTrue(render(sample("45.2"), Map.of()).contains("Active version shims: none"));
++        assertTrue(render(sample("45.2"), Map.of("AdvancedChests", "1.21.11")).contains("AdvancedChests is told 1.21.11"));
++    }
++
++    @Test
++    void offlineDisclaimerPresent() {
++        assertTrue(render(sample("45.2"), Map.of()).contains("can't prove a plugin works"));
++    }
++
++    @Test
++    void shimHintLinePrintedWhenIssueHasShim() {
++        final CompatKnownIssue withShim = new CompatKnownIssue("x", "Foo", "Breaks", "detail", "Update Foo.",
++            McVersionRange.from("26.2"), "1.0", "26.1.2");
++        final String out = render(List.of(new PluginTarget("Foo", "1.0", List.of(withShim), List.of(), null)), Map.of());
++        assertTrue(out.contains("Foo: \"26.1.2\""), out);
++        assertTrue(out.contains("version-shims"), out);
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/TargetScannerTest.java b/src/test/java/com/swag617/spaper/compat/TargetScannerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1775d1f2a6a551429ac1b10bf2144d912397ce93
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/TargetScannerTest.java
+@@ -0,0 +1,115 @@
++package com.swag617.spaper.compat;
++
++import java.nio.file.Path;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class TargetScannerTest {
++    private static final McVersion RUNNING = McVersion.parse("1.21.11").orElseThrow();
++
++    @TempDir
++    Path dir;
++
++    private static McVersion v(final String s) {
++        return McVersion.parse(s).orElseThrow();
++    }
++
++    private List<TargetFinding> findings(final TestJars jar, final String target) throws Exception {
++        final TargetScan scan = TargetScanner.scanJar(jar.write(this.dir, "p.jar").toFile());
++        return TargetScanner.evaluate(scan, RUNNING, v(target));
++    }
++
++    private static TestJars reader() {
++        return new TestJars().callerClass("t/Reader", "org/bukkit/Bukkit", "getBukkitVersion");
++    }
++
++    @Test
++    void enumTableEndingBeforeTargetIsFlagged() throws Exception {
++        final List<TargetFinding> found = findings(reader().enumClass("t/McVersion", "V1_21_4", "V1_21_11", "V26_1_2"), "26.2");
++        assertEquals(1, found.size());
++        assertEquals(TargetFinding.Kind.VERSION_LIST, found.get(0).kind());
++        assertEquals("t.McVersion", found.get(0).className());
++        assertTrue(found.get(0).message().contains("26.1.2"), found.get(0).message());
++        assertTrue(found.get(0).message().contains("26.2"), found.get(0).message());
++    }
++
++    @Test
++    void literalTableIsFlagged() throws Exception {
++        final List<TargetFinding> found = findings(reader().literalClass("t/Table", "1.21.9", "1.21.10", "1.21.11"), "26.2");
++        assertEquals(1, found.size());
++        assertEquals(TargetFinding.Kind.VERSION_LIST, found.get(0).kind());
++        assertTrue(found.get(0).message().contains("1.21.11"));
++    }
++
++    @Test
++    void tableContainingTargetIsQuiet() throws Exception {
++        assertTrue(findings(reader().enumClass("t/McVersion", "V1_21_4", "V1_21_11", "V26_1_2"), "26.1.2").isEmpty());
++    }
++
++    @Test
++    void tableOlderThanRunningIsSkipped() throws Exception {
++        assertTrue(findings(reader().literalClass("t/Table", "1.21.2", "1.21.3", "1.21.4"), "26.2").isEmpty());
++    }
++
++    @Test
++    void twoVersionsIsNotATable() throws Exception {
++        assertTrue(findings(reader().literalClass("t/Table", "1.21.10", "1.21.11"), "26.2").isEmpty());
++    }
++
++    @Test
++    void noVersionReadIsQuiet() throws Exception {
++        assertTrue(findings(new TestJars().literalClass("t/Table", "1.21.9", "1.21.10", "1.21.11"), "26.2").isEmpty());
++    }
++
++    @Test
++    void nmsRevisionNamesAreIgnored() throws Exception {
++        assertTrue(findings(reader().literalClass("t/Table", "v1_21_R1", "v1_21_R2", "v1_21_R3"), "26.2").isEmpty());
++    }
++
++    @Test
++    void bedrockStyleVersionsAreIgnored() throws Exception {
++        // Java editions went from 1.21.11 to 26.1; 1.22 and later are Bedrock or speculative.
++        assertTrue(findings(reader().literalClass("t/Codecs", "1.26.0", "1.26.10", "1.26.43"), "26.2").isEmpty());
++    }
++
++    @Test
++    void oneXRegexFlaggedForMajor26() throws Exception {
++        final TestJars jar = new TestJars().literalClass("t/Parse", "MC: \\d\\.(\\d+)");
++        final List<TargetFinding> found = findings(jar, "26.2");
++        assertEquals(1, found.size());
++        assertEquals(TargetFinding.Kind.ONE_X_PATTERN, found.get(0).kind());
++        assertTrue(findings(new TestJars().literalClass("t/Parse", "MC: \\d\\.(\\d+)"), "1.21.11").isEmpty());
++    }
++
++    @Test
++    void apiVersionNewerThanTarget() throws Exception {
++        final List<TargetFinding> found = findings(new TestJars().pluginYml("1.21"), "1.20.6");
++        assertEquals(1, found.size());
++        assertEquals(TargetFinding.Kind.API_VERSION, found.get(0).kind());
++        assertTrue(found.get(0).message().contains("1.21"));
++        assertTrue(findings(new TestJars().pluginYml("1.21"), "26.2").isEmpty());
++    }
++
++    @Test
++    void corruptClassIsSkipped() throws Exception {
++        final TestJars jar = reader().raw("t/Broken.class", new byte[]{1, 2, 3, 4})
++            .literalClass("t/Table", "1.21.9", "1.21.10", "1.21.11");
++        final TargetScan scan = TargetScanner.scanJar(jar.write(this.dir, "p.jar").toFile());
++        assertNull(scan.error());
++        assertEquals(1, TargetScanner.evaluate(scan, RUNNING, v("26.2")).size());
++    }
++
++    @Test
++    void unreadableJarReportsError() throws Exception {
++        final Path notAJar = this.dir.resolve("x.jar");
++        java.nio.file.Files.writeString(notAJar, "not a zip");
++        final TargetScan scan = TargetScanner.scanJar(notAJar.toFile());
++        assertTrue(scan.error() != null);
++        assertTrue(TargetScanner.evaluate(scan, RUNNING, v("26.2")).isEmpty());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/TestJars.java b/src/test/java/com/swag617/spaper/compat/TestJars.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d53194f5f6623a94e062e52ee4c1d0b69ae9ea7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/TestJars.java
+@@ -0,0 +1,88 @@
++package com.swag617.spaper.compat;
++
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.jar.JarEntry;
++import java.util.jar.JarOutputStream;
++import org.objectweb.asm.ClassWriter;
++import org.objectweb.asm.MethodVisitor;
++import org.objectweb.asm.Opcodes;
++
++/** Builds small plugin-like jars with ASM for the compat scanners' tests. */
++final class TestJars {
++    private final Map<String, byte[]> entries = new LinkedHashMap<>();
++
++    TestJars pluginYml(final String apiVersion) {
++        final String yml = "name: Test\nmain: t.Main\nversion: 1.0\n" + (apiVersion == null ? "" : "api-version: '" + apiVersion + "'\n");
++        this.entries.put("plugin.yml", yml.getBytes(StandardCharsets.UTF_8));
++        return this;
++    }
++
++    /** A class with enum-flagged static fields of the given names. */
++    TestJars enumClass(final String internalName, final String... constants) {
++        final ClassWriter cw = new ClassWriter(0);
++        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_ENUM | Opcodes.ACC_FINAL, internalName, null, "java/lang/Enum", null);
++        for (final String c : constants) {
++            cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL | Opcodes.ACC_ENUM, c, "L" + internalName + ";", null, null).visitEnd();
++        }
++        cw.visitEnd();
++        this.entries.put(internalName + ".class", cw.toByteArray());
++        return this;
++    }
++
++    /** A class whose one method loads each literal with ldc. */
++    TestJars literalClass(final String internalName, final String... literals) {
++        final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
++        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
++        final MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "m", "()V", null, null);
++        mv.visitCode();
++        for (final String literal : literals) {
++            mv.visitLdcInsn(literal);
++            mv.visitInsn(Opcodes.POP);
++        }
++        mv.visitInsn(Opcodes.RETURN);
++        mv.visitMaxs(0, 0);
++        mv.visitEnd();
++        cw.visitEnd();
++        this.entries.put(internalName + ".class", cw.toByteArray());
++        return this;
++    }
++
++    /** A class that calls a static String-returning method, e.g. org/bukkit/Bukkit.getBukkitVersion. */
++    TestJars callerClass(final String internalName, final String owner, final String method) {
++        final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
++        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
++        final MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "m", "()V", null, null);
++        mv.visitCode();
++        mv.visitMethodInsn(Opcodes.INVOKESTATIC, owner, method, "()Ljava/lang/String;", false);
++        mv.visitInsn(Opcodes.POP);
++        mv.visitInsn(Opcodes.RETURN);
++        mv.visitMaxs(0, 0);
++        mv.visitEnd();
++        cw.visitEnd();
++        this.entries.put(internalName + ".class", cw.toByteArray());
++        return this;
++    }
++
++    TestJars raw(final String name, final byte[] bytes) {
++        this.entries.put(name, bytes);
++        return this;
++    }
++
++    Path write(final Path dir, final String fileName) throws IOException {
++        final Path jar = dir.resolve(fileName);
++        try (OutputStream out = Files.newOutputStream(jar); JarOutputStream jos = new JarOutputStream(out)) {
++            for (final Map.Entry<String, byte[]> e : this.entries.entrySet()) {
++                jos.putNextEntry(new JarEntry(e.getKey()));
++                jos.write(e.getValue());
++                jos.closeEntry();
++            }
++        }
++        return jar;
++    }
++}

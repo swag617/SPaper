@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 01:04:18 -0500
+Subject: [PATCH] Compatibility: stale server jar check
+
+At startup, checks that the server code running is the build the
+launched jar contains: the launched Paperclip/bundler jar's listed hash
+(or build number in its name) against the running jar, a cached
+versions/ jar launched directly, and a newer SPaper build for the same
+Minecraft version left unused in the server folder. Warnings are one WARN
+block; compatcheck shows a one-line result. compatibility.stale-jar-check
+(default true) turns it off.
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index e98c6d8d7eb2a77951746e970dd24f4e31ccb053..f322a3e38d90e42e61860d4afdcb9c89663127a6 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -222,6 +222,13 @@ public final class SPaperConfig {
+         dataHotspotsSampleEveryTicks = Math.max(1, Math.min(1200, getInt("data.hotspots.sample-every-ticks", 20)));
+     }
+ 
++    // Compatibility: warn at startup when the server code running is not the build the launched jar contains.
++    public static boolean compatibilityStaleJarCheck;
++
++    private static void compatibilityStaleJar() {
++        compatibilityStaleJarCheck = getBoolean("compatibility.stale-jar-check", true);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 22e9357db60c05107111d43fe8f59ee76242d9fd..0b188be406f224258e0a89cf3a7378535bd3e6ab 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1287,6 +1287,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             LOGGER.info("Done ({})! For help, type \"help\"", String.format(java.util.Locale.ROOT, "%.3fs", actualDoneTimeMs / 1000.00D)); // Paper - Improve startup message
+             com.swag617.spaper.SPaperDiagnostics.onStartupComplete(); // SPaper - boot report card
+             com.swag617.spaper.SPaperData.onStartupComplete(); // SPaper - data
++            com.swag617.spaper.SPaperCompat.onStartupComplete(); // SPaper - compatibility: stale jar check
+             org.spigotmc.WatchdogThread.tick();
+             // Paper end
+             org.spigotmc.WatchdogThread.hasStarted = true; // Paper

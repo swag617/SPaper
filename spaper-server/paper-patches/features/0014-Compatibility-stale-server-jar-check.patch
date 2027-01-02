@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 01:04:18 -0500
+Subject: [PATCH] Compatibility: stale server jar check
+
+At startup, checks that the server code running is the build the
+launched jar contains: the launched Paperclip/bundler jar's listed hash
+(or build number in its name) against the running jar, a cached
+versions/ jar launched directly, and a newer SPaper build for the same
+Minecraft version left unused in the server folder. Warnings are one WARN
+block; compatcheck shows a one-line result. compatibility.stale-jar-check
+(default true) turns it off.
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperCompat.java b/src/main/java/com/swag617/spaper/SPaperCompat.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f6fb58a622cec3f09d78d70232829516a4db620
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/SPaperCompat.java
+@@ -0,0 +1,94 @@
++package com.swag617.spaper;
++
++import com.swag617.spaper.compat.StaleJarCheck;
++import com.swag617.spaper.compat.StaleJarFacts;
++import com.swag617.spaper.compat.StaleJarResult;
++import io.papermc.paper.ServerBuildInfo;
++import java.net.URISyntaxException;
++import java.nio.file.Path;
++import java.security.CodeSource;
++import org.apache.logging.log4j.LogManager;
++import org.bukkit.Bukkit;
++import org.bukkit.craftbukkit.CraftServer;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * SPaper's host for the self-contained {@code com.swag617.spaper.compat} package: gathers the
++ * facts the pure checks need from the running server and reports the results. Nothing here
++ * ever lets an exception escape into startup.
++ */
++@DefaultQualifier(NonNull.class)
++public final class SPaperCompat {
++    private static volatile @Nullable StaleJarResult staleJar;
++    private static volatile boolean staleJarRunning;
++
++    private SPaperCompat() {
++    }
++
++    /** Called once the server has finished starting; the stale jar check runs on its own thread. */
++    public static void onStartupComplete() {
++        if (!SPaperConfig.compatibilityStaleJarCheck) {
++            return;
++        }
++        try {
++            final StaleJarFacts facts = facts();
++            staleJarRunning = true;
++            final Thread thread = new Thread(() -> {
++                try {
++                    final StaleJarResult result = StaleJarCheck.check(facts);
++                    staleJar = result;
++                    if (!result.warnings().isEmpty()) {
++                        LogManager.getLogger("SPaper").warn(String.join("\n", result.warnings()));
++                    }
++                } catch (final RuntimeException | LinkageError e) {
++                    LogManager.getLogger("SPaper").warn("Server jar check failed", e);
++                } finally {
++                    staleJarRunning = false;
++                }
++            }, "SPaper Compat");
++            thread.setDaemon(true);
++            thread.start();
++        } catch (final RuntimeException | LinkageError e) {
++            staleJarRunning = false;
++            LogManager.getLogger("SPaper").warn("Server jar check failed to start", e);
++        }
++    }
++
++    /** One line for compatcheck: the stale jar check's outcome. */
++    public static String serverJarLine() {
++        if (!SPaperConfig.compatibilityStaleJarCheck) {
++            return "Server jar: not checked (compatibility.stale-jar-check is off).";
++        }
++        final StaleJarResult result = staleJar;
++        if (result != null) {
++            return result.statusLine();
++        }
++        return staleJarRunning ? "Server jar: check still running." : "Server jar: not checked.";
++    }
++
++    private static StaleJarFacts facts() {
++        final Path serverDir = Path.of("").toAbsolutePath();
++        final ServerBuildInfo build = ServerBuildInfo.buildInfo();
++        final String commit = build.gitCommit().map(c -> c.length() > 7 ? c.substring(0, 7) : c).orElse(null);
++        return new StaleJarFacts(
++            StaleJarCheck.launchJarFrom(System.getProperty("sun.java.command"), serverDir),
++            runningJar(),
++            build.buildNumber(),
++            commit,
++            Bukkit.getMinecraftVersion(),
++            serverDir,
++            CraftServer.class.getClassLoader() == ClassLoader.getSystemClassLoader()
++        );
++    }
++
++    private static @Nullable Path runningJar() {
++        try {
++            final CodeSource source = CraftServer.class.getProtectionDomain().getCodeSource();
++            return source == null || source.getLocation() == null ? null : Path.of(source.getLocation().toURI());
++        } catch (final URISyntaxException | RuntimeException e) {
++            return null;
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 272e64eff03bdcb8f200c0ef14126d7e7187fd4f..094585c444782aa4c4ff6b59dabac2b73a3a8565 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -478,6 +478,7 @@ public final class SPaperCommand extends Command {
+             versions.add(plugin.getPluginMeta().getVersion());
+             jars.add(CompatScanner.resolveJarFile(plugin));
+         }
++        final String serverJarLine = com.swag617.spaper.SPaperCompat.serverJarLine();
+         final MinecraftServer server = MinecraftServer.getServer();
+         final Thread scanThread = new Thread(() -> {
+             final List<PluginTarget> results = new ArrayList<>(names.size());
+@@ -490,7 +491,7 @@ public final class SPaperCommand extends Command {
+                     com.swag617.spaper.compat.CompatKnownIssues.matchingTarget(names.get(i), target),
+                     TargetScanner.evaluate(scan, running, target), scan.error()));
+             }
+-            final List<String> lines = TargetReport.render(target, running, results, java.util.Map.of(), null);
++            final List<String> lines = TargetReport.render(target, running, results, java.util.Map.of(), serverJarLine);
+             server.execute(() -> sendTargetLines(sender, lines));
+         }, "SPaper-CompatCheck");
+         scanThread.setDaemon(true);
+@@ -512,6 +513,7 @@ public final class SPaperCommand extends Command {
+ 
+     private static void sendCompatReport(final CommandSender sender, final List<CompatPluginReport> reports) {
+         sender.sendMessage(text("SPaper Compatibility Check", GOLD));
++        sender.sendMessage(text(com.swag617.spaper.SPaperCompat.serverJarLine(), GRAY));
+ 
+         int confirmedCount = 0;
+         int heuristicCount = 0;
+diff --git a/src/main/java/com/swag617/spaper/compat/StaleJarCheck.java b/src/main/java/com/swag617/spaper/compat/StaleJarCheck.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7050eedb6d45dc4152dc10cd0ee45752617d0f75
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/StaleJarCheck.java
+@@ -0,0 +1,217 @@
++package com.swag617.spaper.compat;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.DirectoryStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.ArrayList;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Locale;
++import java.util.OptionalInt;
++import java.util.jar.JarEntry;
++import java.util.jar.JarFile;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Checks that the server code running is the build the launched jar contains. Three rules,
++ * strongest first:
++ * <ol>
++ *   <li>the launched Paperclip/bundler jar lists a different server-jar hash than the running jar
++ *   (or, without a readable list, its file name carries a different build number);</li>
++ *   <li>the cached {@code versions/} jar itself was launched, so replacing the SPaper jar changes
++ *   nothing;</li>
++ *   <li>a newer SPaper build for the same Minecraft version sits in the server folder unused.</li>
++ * </ol>
++ * Reads files only; call it off the main thread (hashing a server jar takes a moment).
++ */
++@DefaultQualifier(NonNull.class)
++public final class StaleJarCheck {
++    private StaleJarCheck() {
++    }
++
++    public static StaleJarResult check(final StaleJarFacts facts) {
++        final Path running = facts.runningJar();
++        if (running == null || !Files.isRegularFile(running)) {
++            return new StaleJarResult(false, true, "Server jar: not checked (development run).", List.of());
++        }
++        final Path launch = facts.launchJar();
++        final boolean cachedOnClassPath = facts.runningJarOnClassPath() && inVersionsFolder(facts.serverDir(), running);
++        if (launch == null && !cachedOnClassPath) {
++            return new StaleJarResult(false, true, "Server jar: not checked (couldn't tell which jar was launched).", List.of());
++        }
++        final String mc = facts.mcVersion();
++        final String runningDesc = describeBuild(facts);
++        final List<String> problems = new ArrayList<>();
++        try {
++            if (cachedOnClassPath || same(launch, running)) {
++                if (inVersionsFolder(facts.serverDir(), running)) {
++                    problems.add("The server was started from its cached copy (" + relative(facts.serverDir(), running)
++                        + ") instead of the SPaper jar. Replacing the SPaper jar will never change what runs. "
++                        + "Fix: point your start script or panel at the SPaper jar (spaper-paperclip-...jar).");
++                }
++            } else {
++                final String listed = listedServerHash(launch, mc);
++                if (listed != null) {
++                    if (!listed.equalsIgnoreCase(sha256(running))) {
++                        problems.add("You launched " + launch.getFileName() + ", but the server code running ("
++                            + relative(facts.serverDir(), running) + ", " + runningDesc
++                            + ") is not the build that jar contains. Fix: stop the server, delete the versions/" + mc
++                            + "/ folder, and start it again with " + launch.getFileName() + ".");
++                    }
++                } else {
++                    final OptionalInt launchBuild = buildFromName(launch.getFileName().toString(), mc);
++                    if (launchBuild.isPresent() && facts.runningBuild().isPresent()
++                        && launchBuild.getAsInt() != facts.runningBuild().getAsInt()) {
++                        problems.add("You launched " + launch.getFileName() + " (build " + launchBuild.getAsInt()
++                            + "), but build " + facts.runningBuild().getAsInt() + " is running. Fix: stop the server, delete the versions/"
++                            + mc + "/ folder, and start it again.");
++                    }
++                }
++            }
++            if (facts.runningBuild().isPresent()) {
++                final Path newer = newestBuildInFolder(facts.serverDir(), mc, facts.runningBuild().getAsInt());
++                if (newer != null) {
++                    problems.add(newer.getFileName() + " (build " + buildFromName(newer.getFileName().toString(), mc).getAsInt()
++                        + ") is in the server folder, but build " + facts.runningBuild().getAsInt()
++                        + " is running. Fix: check that your start script or panel's jar setting points at the new jar.");
++                }
++            }
++        } catch (final IOException | RuntimeException e) {
++            return new StaleJarResult(false, true, "Server jar: not checked (" + e.getMessage() + ").", List.of());
++        }
++        if (problems.isEmpty()) {
++            return new StaleJarResult(true, true, "Server jar: OK, " + runningDesc + " is running, the jar you launched.", List.of());
++        }
++        final List<String> warnings = new ArrayList<>();
++        warnings.add("Server jar: the build running may not be the one you deployed.");
++        for (final String problem : problems) {
++            warnings.add(" - " + problem);
++        }
++        return new StaleJarResult(true, false, "Server jar: WARNING. " + problems.get(0), warnings);
++    }
++
++    /** The hash {@code META-INF/versions.list} gives for this Minecraft version, or null if the jar has no such list. */
++    public static @Nullable String listedServerHash(final Path jar, final String mc) throws IOException {
++        try (JarFile file = new JarFile(jar.toFile())) {
++            final JarEntry entry = file.getJarEntry("META-INF/versions.list");
++            if (entry == null) {
++                return null;
++            }
++            final List<String[]> rows = new ArrayList<>();
++            try (BufferedReader reader = new BufferedReader(new InputStreamReader(file.getInputStream(entry), StandardCharsets.UTF_8))) {
++                String line;
++                while ((line = reader.readLine()) != null) {
++                    final String[] parts = line.trim().split("\t");
++                    if (parts.length >= 3) {
++                        rows.add(parts);
++                    }
++                }
++            }
++            for (final String[] row : rows) {
++                if (row[1].equals(mc)) {
++                    return row[0];
++                }
++            }
++            return rows.size() == 1 ? rows.get(0)[0] : null;
++        } catch (final java.util.zip.ZipException e) {
++            return null;
++        }
++    }
++
++    public static String sha256(final Path file) throws IOException {
++        final MessageDigest digest;
++        try {
++            digest = MessageDigest.getInstance("SHA-256");
++        } catch (final NoSuchAlgorithmException e) {
++            throw new IllegalStateException(e);
++        }
++        try (InputStream in = Files.newInputStream(file)) {
++            final byte[] buffer = new byte[1 << 16];
++            int read;
++            while ((read = in.read(buffer)) > 0) {
++                digest.update(buffer, 0, read);
++            }
++        }
++        return HexFormat.of().formatHex(digest.digest());
++    }
++
++    /** The build number in a SPaper release jar's file name for this Minecraft version. */
++    public static OptionalInt buildFromName(final String fileName, final String mc) {
++        final Matcher matcher = Pattern.compile("^spaper-(?:paperclip|bundler)-" + Pattern.quote(mc) + "\\.build\\.(\\d+)\\b")
++            .matcher(fileName);
++        return matcher.find() ? OptionalInt.of(Integer.parseInt(matcher.group(1))) : OptionalInt.empty();
++    }
++
++    /**
++     * The jar in {@code sun.java.command} (everything up to the first ".jar"), if it exists. The
++     * property loses quoting, so a path with spaces is found by existence, not by splitting.
++     */
++    public static @Nullable Path launchJarFrom(final @Nullable String sunJavaCommand, final Path workDir) {
++        if (sunJavaCommand == null) {
++            return null;
++        }
++        final int end = sunJavaCommand.toLowerCase(Locale.ROOT).indexOf(".jar");
++        if (end < 0) {
++            return null;
++        }
++        final String candidate = sunJavaCommand.substring(0, end + 4);
++        try {
++            final Path path = workDir.resolve(candidate).normalize();
++            return Files.isRegularFile(path) ? path : null;
++        } catch (final RuntimeException e) {
++            return null;
++        }
++    }
++
++    private static @Nullable Path newestBuildInFolder(final Path dir, final String mc, final int runningBuild) throws IOException {
++        Path best = null;
++        int bestBuild = runningBuild;
++        try (DirectoryStream<Path> jars = Files.newDirectoryStream(dir, "*.jar")) {
++            for (final Path jar : jars) {
++                final OptionalInt build = buildFromName(jar.getFileName().toString(), mc);
++                if (build.isPresent() && build.getAsInt() > bestBuild) {
++                    best = jar;
++                    bestBuild = build.getAsInt();
++                }
++            }
++        }
++        return best;
++    }
++
++    private static String describeBuild(final StaleJarFacts facts) {
++        final String commit = facts.runningCommit() == null ? "" : " (" + facts.runningCommit() + ")";
++        return facts.runningBuild().isPresent() ? "build " + facts.runningBuild().getAsInt() + commit : "a local build" + commit;
++    }
++
++    private static boolean same(final Path a, final Path b) {
++        try {
++            return Files.isSameFile(a, b);
++        } catch (final IOException e) {
++            return a.toAbsolutePath().normalize().equals(b.toAbsolutePath().normalize());
++        }
++    }
++
++    private static boolean inVersionsFolder(final Path serverDir, final Path jar) {
++        final Path rel = serverDir.toAbsolutePath().normalize().relativize(jar.toAbsolutePath().normalize());
++        return rel.getNameCount() > 1 && rel.getName(0).toString().equals("versions");
++    }
++
++    private static String relative(final Path serverDir, final Path file) {
++        try {
++            return serverDir.toAbsolutePath().normalize().relativize(file.toAbsolutePath().normalize()).toString().replace('\\', '/');
++        } catch (final IllegalArgumentException e) {
++            return file.toString();
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/StaleJarFacts.java b/src/main/java/com/swag617/spaper/compat/StaleJarFacts.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc88a0282e37f22ec4e5466f9f187467e340dfa7
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/StaleJarFacts.java
+@@ -0,0 +1,31 @@
++package com.swag617.spaper.compat;
++
++import java.nio.file.Path;
++import java.util.OptionalInt;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * What the JVM knows about which server build was meant to run and which one is running.
++ *
++ * @param launchJar     the jar given to {@code java -jar}, or null if unknown
++ * @param runningJar    where the server classes were loaded from (a directory in dev runs)
++ * @param runningBuild  the running build number; empty for local builds
++ * @param runningCommit the running git commit, short form, or null
++ * @param mcVersion     the running Minecraft version id
++ * @param serverDir     the server's working directory
++ * @param runningJarOnClassPath true when the server classes came from the JVM's own class path
++ *                      ({@code java -cp ...}) rather than from a launcher such as Paperclip
++ */
++@DefaultQualifier(NonNull.class)
++public record StaleJarFacts(
++    @Nullable Path launchJar,
++    @Nullable Path runningJar,
++    OptionalInt runningBuild,
++    @Nullable String runningCommit,
++    String mcVersion,
++    Path serverDir,
++    boolean runningJarOnClassPath
++) {
++}
+diff --git a/src/main/java/com/swag617/spaper/compat/StaleJarResult.java b/src/main/java/com/swag617/spaper/compat/StaleJarResult.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..67d1567d59b4534f097776b6981fb5a36829f47b
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/compat/StaleJarResult.java
+@@ -0,0 +1,16 @@
++package com.swag617.spaper.compat;
++
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Outcome of {@link StaleJarCheck#check}: {@code statusLine} is the one-line summary compatcheck
++ * shows; {@code warnings} is the console block (empty when all is well or nothing could be checked).
++ */
++@DefaultQualifier(NonNull.class)
++public record StaleJarResult(boolean checked, boolean ok, String statusLine, List<String> warnings) {
++    public StaleJarResult {
++        warnings = List.copyOf(warnings);
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/compat/StaleJarCheckTest.java b/src/test/java/com/swag617/spaper/compat/StaleJarCheckTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae320592d8629b503a2d610f44288ef0535d4bc7
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/compat/StaleJarCheckTest.java
+@@ -0,0 +1,154 @@
++package com.swag617.spaper.compat;
++
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.OptionalInt;
++import java.util.jar.JarEntry;
++import java.util.jar.JarOutputStream;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class StaleJarCheckTest {
++    private static final String MC = "1.21.11";
++
++    @TempDir
++    Path server;
++    private Path running;
++
++    @BeforeEach
++    void setUp() throws Exception {
++        Files.createDirectories(this.server.resolve("versions/1.21.11"));
++        this.running = this.server.resolve("versions/1.21.11/spaper-1.21.11.jar");
++        jar(this.running, "server-code", "build 2 contents");
++    }
++
++    private static void jar(final Path path, final String entry, final String content) throws Exception {
++        try (OutputStream out = Files.newOutputStream(path); JarOutputStream jos = new JarOutputStream(out)) {
++            jos.putNextEntry(new JarEntry(entry));
++            jos.write(content.getBytes(StandardCharsets.UTF_8));
++            jos.closeEntry();
++        }
++    }
++
++    private Path paperclip(final String name, final String listedHash) throws Exception {
++        final Path path = this.server.resolve(name);
++        jar(path, "META-INF/versions.list", listedHash + "\t" + MC + "\t" + MC + "/spaper-" + MC + ".jar\n");
++        return path;
++    }
++
++    private StaleJarFacts facts(final Path launch, final OptionalInt build) {
++        return new StaleJarFacts(launch, this.running, build, "9d468e5", MC, this.server, false);
++    }
++
++    @Test
++    void cleanLaunchIsOk() throws Exception {
++        final Path launch = this.paperclip("spaper-paperclip-1.21.11.build.2-stable-mojmap.jar", StaleJarCheck.sha256(this.running));
++        final StaleJarResult result = StaleJarCheck.check(this.facts(launch, OptionalInt.of(2)));
++        assertTrue(result.checked());
++        assertTrue(result.ok(), result.toString());
++        assertTrue(result.warnings().isEmpty());
++        assertEquals("Server jar: OK, build 2 (9d468e5) is running, the jar you launched.", result.statusLine());
++    }
++
++    @Test
++    void hashMismatchWarns() throws Exception {
++        final Path launch = this.paperclip("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar", "00ff");
++        final StaleJarResult result = StaleJarCheck.check(this.facts(launch, OptionalInt.of(2)));
++        assertFalse(result.ok());
++        final String text = String.join("\n", result.warnings());
++        assertTrue(text.contains("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar"), text);
++        assertTrue(text.contains("not the build that jar contains"), text);
++        assertTrue(text.contains("delete the versions/1.21.11/ folder"), text);
++        assertTrue(result.statusLine().startsWith("Server jar: WARNING"), result.statusLine());
++    }
++
++    @Test
++    void nameBuildMismatchWarnsWhenHashUnreadable() throws Exception {
++        final Path launch = this.server.resolve("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar");
++        jar(launch, "other", "x");
++        final StaleJarResult result = StaleJarCheck.check(this.facts(launch, OptionalInt.of(2)));
++        assertFalse(result.ok());
++        assertTrue(String.join("\n", result.warnings()).contains("(build 3), but build 2 is running"), result.warnings().toString());
++    }
++
++    @Test
++    void cachedJarLaunchedDirectly() {
++        final StaleJarResult result = StaleJarCheck.check(this.facts(this.running, OptionalInt.of(2)));
++        assertFalse(result.ok());
++        final String text = String.join("\n", result.warnings());
++        assertTrue(text.contains("cached copy"), text);
++        assertTrue(text.contains("will never change what runs"), text);
++    }
++
++    @Test
++    void cachedJarOnClassPath() {
++        // java -cp versions/1.21.11/spaper-1.21.11.jar;libraries/... org.bukkit.craftbukkit.Main: no launch jar to name.
++        final StaleJarResult result = StaleJarCheck.check(
++            new StaleJarFacts(null, this.running, OptionalInt.of(2), "9d468e5", MC, this.server, true));
++        assertTrue(result.checked());
++        assertFalse(result.ok());
++        assertTrue(String.join("\n", result.warnings()).contains("cached copy"), result.warnings().toString());
++    }
++
++    @Test
++    void newerBuildInFolderWarns() throws Exception {
++        final Path launch = this.paperclip("spaper-paperclip-1.21.11.build.2-stable-mojmap.jar", StaleJarCheck.sha256(this.running));
++        this.paperclip("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar", "00ff");
++        this.paperclip("spaper-paperclip-26.2.build.9-stable.jar", "00ff"); // another line: ignored
++        final StaleJarResult result = StaleJarCheck.check(this.facts(launch, OptionalInt.of(2)));
++        assertFalse(result.ok());
++        final String text = String.join("\n", result.warnings());
++        assertTrue(text.contains("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar (build 3) is in the server folder, but build 2 is running"), text);
++        assertFalse(text.contains("26.2"), text);
++    }
++
++    @Test
++    void localBuildSkipsBuildNumberRules() throws Exception {
++        final Path launch = this.paperclip("spaper-paperclip-1.21.11.local-SNAPSHOT-mojmap.jar", StaleJarCheck.sha256(this.running));
++        this.paperclip("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar", "00ff");
++        final StaleJarResult result = StaleJarCheck.check(this.facts(launch, OptionalInt.empty()));
++        assertTrue(result.ok(), result.toString());
++        assertEquals("Server jar: OK, a local build (9d468e5) is running, the jar you launched.", result.statusLine());
++    }
++
++    @Test
++    void devRunAndNoLaunchJarAreSilent() throws Exception {
++        final StaleJarResult dev = StaleJarCheck.check(new StaleJarFacts(null, this.server, OptionalInt.of(2), null, MC, this.server, false));
++        assertFalse(dev.checked());
++        assertTrue(dev.warnings().isEmpty());
++        assertEquals("Server jar: not checked (development run).", dev.statusLine());
++        final StaleJarResult noLaunch = StaleJarCheck.check(this.facts(null, OptionalInt.of(2)));
++        assertFalse(noLaunch.checked());
++        assertTrue(noLaunch.warnings().isEmpty());
++        assertEquals("Server jar: not checked (couldn't tell which jar was launched).", noLaunch.statusLine());
++    }
++
++    @Test
++    void launchJarFromParsesCommand() throws Exception {
++        Files.writeString(this.server.resolve("spaper.jar"), "x");
++        assertEquals(this.server.resolve("spaper.jar").normalize(), StaleJarCheck.launchJarFrom("spaper.jar nogui", this.server));
++        Files.createDirectories(this.server.resolve("My Server"));
++        final Path spaced = this.server.resolve("My Server/spaper.jar");
++        Files.writeString(spaced, "x");
++        assertEquals(spaced.normalize(), StaleJarCheck.launchJarFrom(spaced + " nogui", this.server));
++        assertNull(StaleJarCheck.launchJarFrom("org.example.Main --x", this.server));
++        assertNull(StaleJarCheck.launchJarFrom(null, this.server));
++        assertNull(StaleJarCheck.launchJarFrom("missing.jar", this.server));
++    }
++
++    @Test
++    void buildFromName() {
++        assertEquals(OptionalInt.of(3), StaleJarCheck.buildFromName("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar", MC));
++        assertEquals(OptionalInt.of(12), StaleJarCheck.buildFromName("spaper-bundler-1.21.11.build.12-stable-mojmap.jar", MC));
++        assertEquals(OptionalInt.empty(), StaleJarCheck.buildFromName("spaper-paperclip-1.21.1.build.3-stable.jar", MC));
++        assertEquals(OptionalInt.empty(), StaleJarCheck.buildFromName("spaper-paperclip-1.21.11.local-SNAPSHOT-mojmap.jar", MC));
++    }
++}
