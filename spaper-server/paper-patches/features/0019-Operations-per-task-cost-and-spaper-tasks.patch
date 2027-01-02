@@ -1,0 +1,1442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:28:58 -0500
+Subject: [PATCH] Operations: per-task cost and /spaper tasks
+
+
+diff --git a/src/main/java/com/destroystokyo/paper/ServerSchedulerReportingWrapper.java b/src/main/java/com/destroystokyo/paper/ServerSchedulerReportingWrapper.java
+index f699ce18ca044f813e194ef2786b7ea853ea86e7..8da2c1213cb529da10eb7b86f90e473533c89727 100644
+--- a/src/main/java/com/destroystokyo/paper/ServerSchedulerReportingWrapper.java
++++ b/src/main/java/com/destroystokyo/paper/ServerSchedulerReportingWrapper.java
+@@ -18,8 +18,11 @@ public class ServerSchedulerReportingWrapper implements Runnable {
+ 
+     @Override
+     public void run() {
++        final long spaperStart = com.swag617.spaper.SPaperOps.asyncStarted(internalTask); // SPaper - operations: per-task cost
++        boolean spaperThrew = true;
+         try {
+             internalTask.run();
++            spaperThrew = false;
+         } catch (RuntimeException e) {
+             internalTask.getOwner().getServer().getPluginManager().callEvent(
+                     new ServerExceptionEvent(new ServerSchedulerException(e, internalTask))
+@@ -29,6 +32,12 @@ public class ServerSchedulerReportingWrapper implements Runnable {
+             internalTask.getOwner().getServer().getPluginManager().callEvent(
+                     new ServerExceptionEvent(new ServerSchedulerException(t, internalTask))
+             ); //Do not rethrow, since it is not permitted with Runnable#run
++        // SPaper start - operations: per-task cost
++        } finally {
++            if (spaperStart != 0L) {
++                com.swag617.spaper.SPaperOps.asyncEnded(internalTask, System.nanoTime() - spaperStart, spaperThrew);
++            }
++        // SPaper end - operations
+         }
+     }
+ 
+diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
+index 751071fe3c046736f67ec072e6de73cda72164b5..9f0ff80e55fc0172e651eefa9cc7f8bf9fb53d02 100644
+--- a/src/main/java/com/swag617/spaper/SPaperOps.java
++++ b/src/main/java/com/swag617/spaper/SPaperOps.java
+@@ -17,6 +17,10 @@ import com.swag617.spaper.ops.JarInstall;
+ import com.swag617.spaper.ops.KnownIssuesGate;
+ import com.swag617.spaper.ops.ReleaseClient;
+ import com.swag617.spaper.ops.SPaperRelease;
++import com.swag617.spaper.ops.TaskCostTracker;
++import com.swag617.spaper.ops.TaskKey;
++import com.swag617.spaper.ops.TaskWindow;
++import com.swag617.spaper.ops.TasksView;
+ import com.swag617.spaper.ops.UpdateChoice;
+ import com.swag617.spaper.ops.UpdateMessages;
+ import com.swag617.spaper.ops.UpdateMode;
+@@ -52,6 +56,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
+ import org.apache.logging.log4j.LogManager;
+ import org.apache.logging.log4j.Logger;
+ import org.bukkit.Bukkit;
++import org.bukkit.craftbukkit.scheduler.CraftTask;
+ import org.bukkit.plugin.Plugin;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -140,6 +145,83 @@ public final class SPaperOps {
+         }
+     }
+ 
++    // ---- Scheduled tasks: per-task cost (timing follows data.plugin-cost.enabled) ----
++
++    private static final TaskCostTracker TASKS = new TaskCostTracker();
++    private static volatile boolean taskErrorLogged;
++
++    /** Main thread, once per tick from the sync scheduler's heartbeat. */
++    public static void onSchedulerTick() {
++        try {
++            TASKS.onTick();
++        } catch (final RuntimeException e) {
++            taskError(e);
++        }
++    }
++
++    /** {@code System.nanoTime()} to time a task run with, or 0 when task timing is off. */
++    public static long taskTimingStart() {
++        if (!SPaperConfig.dataPluginCostEnabled) {
++            return 0L;
++        }
++        final long now = System.nanoTime();
++        return now == 0L ? 1L : now;
++    }
++
++    /** Main thread, after a sync task ran. */
++    public static void taskRan(final CraftTask task, final long nanos, final boolean threw) {
++        try {
++            TASKS.sync(key(task), task.getTaskId(), task.spaperPeriod(), nanos, threw);
++        } catch (final RuntimeException e) {
++            taskError(e);
++        }
++    }
++
++    /** Async worker thread, before an async task runs. Returns the start time, or 0 when timing is off. */
++    public static long asyncStarted(final CraftTask task) {
++        final long start = taskTimingStart();
++        if (start != 0L) {
++            try {
++                TASKS.asyncStart(task.getTaskId(), key(task), start);
++            } catch (final RuntimeException e) {
++                taskError(e);
++            }
++        }
++        return start;
++    }
++
++    /** Async worker thread, after an async task ran (from a {@code finally}). */
++    public static void asyncEnded(final CraftTask task, final long nanos, final boolean threw) {
++        try {
++            TASKS.asyncEnd(task.getTaskId());
++            TASKS.async(key(task), task.getTaskId(), task.spaperPeriod(), nanos, threw);
++        } catch (final RuntimeException e) {
++            taskError(e);
++        }
++    }
++
++    private static TaskKey key(final CraftTask task) {
++        @Nullable TaskKey key = task.spaperKey;
++        if (key == null) {
++            key = new TaskKey(task.getOwner() == null ? "unknown" : task.getOwner().getName(), task.spaperTaskClass());
++            task.spaperKey = key; // benign race: records are immutable
++        }
++        return key;
++    }
++
++    private static void taskError(final RuntimeException e) {
++        if (!taskErrorLogged) {
++            taskErrorLogged = true;
++            LOG.warn("Task timing failed; scheduled tasks still run", e);
++        }
++    }
++
++    /** {@code /spaper tasks [1m|15m]}. Main thread. */
++    public static List<String> tasksLines(final TaskWindow window) {
++        return TasksView.render(window, TASKS.topSync(window, 10), TASKS.topAsync(window, 5, System.nanoTime()), List.of(),
++            SPaperConfig.dataPluginCostEnabled);
++    }
++
+     /** Paper's own update check and its papermc.io messages are replaced by SPaper's. */
+     public static boolean replacesPaperUpdateCheck() {
+         return true;
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 9daa169b2fc0d3023aaae0daab2a5cd1a0c58f71..cb769e2223918387152f95c00a72554f23a979cc 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -61,8 +61,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes|hotspots|update";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes" + ";" + BASE_PERM + ".hotspots" + ";" + BASE_PERM + ".update");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes|hotspots|update|tasks";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes" + ";" + BASE_PERM + ".hotspots" + ";" + BASE_PERM + ".update" + ";" + BASE_PERM + ".tasks");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -76,6 +76,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".changes", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".hotspots", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".update", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".tasks", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -129,6 +130,9 @@ public final class SPaperCommand extends Command {
+             if ("update".startsWith(partial)) {
+                 completions.add("update");
+             }
++            if ("tasks".startsWith(partial)) {
++                completions.add("tasks");
++            }
+             return completions;
+         }
+         if (args.length == 2 && args[0].equalsIgnoreCase("update")) {
+@@ -140,6 +144,15 @@ public final class SPaperCommand extends Command {
+             }
+             return completions;
+         }
++        if (args.length == 2 && args[0].equalsIgnoreCase("tasks")) {
++            final List<String> completions = new ArrayList<>(4);
++            for (final String sub : TASKS_SUBCOMMANDS) {
++                if (sub.startsWith(args[1].toLowerCase(Locale.ROOT))) {
++                    completions.add(sub);
++                }
++            }
++            return completions;
++        }
+         if (args.length == 2 && args[0].equalsIgnoreCase("incidents")) {
+             final Data data = Data.current();
+             final List<String> completions = new ArrayList<>();
+@@ -194,6 +207,13 @@ public final class SPaperCommand extends Command {
+             return this.executeUpdate(sender, args);
+         }
+ 
++        if (args[0].equalsIgnoreCase("tasks")) {
++            if (!testPermission(sender, BASE_PERM + ".tasks")) {
++                return true;
++            }
++            return this.executeTasks(sender, args);
++        }
++
+         if (args[0].equalsIgnoreCase("health")) {
+             if (!testPermission(sender, BASE_PERM + ".health")) {
+                 return true;
+@@ -521,6 +541,24 @@ public final class SPaperCommand extends Command {
+         return true;
+     }
+ 
++    private static final List<String> TASKS_SUBCOMMANDS = List.of("1m", "15m");
++
++    /** {@code /spaper tasks [1m|15m]}: costliest scheduled tasks. Main thread. */
++    private boolean executeTasks(final CommandSender sender, final String[] args) {
++        final java.util.Optional<com.swag617.spaper.ops.TaskWindow> window = args.length == 1
++            ? java.util.Optional.of(com.swag617.spaper.ops.TaskWindow.FIFTEEN_MINUTES)
++            : args.length == 2 ? com.swag617.spaper.ops.TaskWindow.parse(args[1]) : java.util.Optional.empty();
++        if (window.isEmpty()) {
++            sender.sendMessage(text("Usage: /spaper tasks [1m|15m]", RED));
++            return true;
++        }
++        final List<String> lines = com.swag617.spaper.SPaperOps.tasksLines(window.get());
++        for (int i = 0; i < lines.size(); i++) {
++            sender.sendMessage(text(lines.get(i), i == 0 ? GOLD : GRAY));
++        }
++        return true;
++    }
++
+     private boolean executeCompatCheckTarget(final CommandSender sender, final McVersion running, final McVersion target) {
+         final Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
+         sender.sendMessage(text("Scanning " + plugins.length + " plugin jar(s) for Minecraft " + target + "...", GRAY));
+diff --git a/src/main/java/com/swag617/spaper/ops/AsyncLine.java b/src/main/java/com/swag617/spaper/ops/AsyncLine.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc8c16356fdbbbb6d3e849531346b904a8cee084
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/AsyncLine.java
+@@ -0,0 +1,17 @@
++package com.swag617.spaper.ops;
++
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * One async task group over a window; ids and period as in {@link SyncLine}. {@code msPerRun} is
++ * over the runs that finished in the window (0 when none did). {@code runningForNanos} is how long
++ * the oldest run still in progress has been going, 0 when none is.
++ */
++@DefaultQualifier(NonNull.class)
++public record AsyncLine(TaskKey key, List<Integer> repeatingIds, long period, double msPerRun, long runs, long errors, long runningForNanos) {
++    public AsyncLine {
++        repeatingIds = List.copyOf(repeatingIds);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/SyncLine.java b/src/main/java/com/swag617/spaper/ops/SyncLine.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbf485130d2e769dac91dca89fb2346785fb11af
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/SyncLine.java
+@@ -0,0 +1,17 @@
++package com.swag617.spaper.ops;
++
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * One main-thread task group over a window. {@code repeatingIds} are the sorted ids of its
++ * repeating tasks that ran in the window (empty: only one-shot runs). {@code period} is the
++ * latest repeating period seen, or the latest one-shot period (0 or less) when there are no ids.
++ */
++@DefaultQualifier(NonNull.class)
++public record SyncLine(TaskKey key, List<Integer> repeatingIds, long period, double msPerTick, long runs, long errors) {
++    public SyncLine {
++        repeatingIds = List.copyOf(repeatingIds);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/TaskCostTracker.java b/src/main/java/com/swag617/spaper/ops/TaskCostTracker.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d55e3adcc7b2f6bd3fbce199536bce78681976a
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/TaskCostTracker.java
+@@ -0,0 +1,373 @@
++package com.swag617.spaper.ops;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Scheduled task cost per {@link TaskKey}, in one-minute slices: the last 15 completed minutes
++ * plus the current one. A window covers the current minute and the last {@link TaskWindow#minutes()}
++ * completed ones.
++ *
++ * <p>Sync side ({@link #sync}, {@link #onTick()}, {@link #topSync}): main thread only and
++ * unsynchronized. Once a group's accumulator exists, recording a run is a map lookup and a few
++ * array writes with no allocation. Async side ({@link #async}, {@link #asyncStart},
++ * {@link #asyncEnd}, {@link #topAsync}): any thread, guarded by its own lock.
++ * {@link #lastMinuteTop(int)}: any thread; it reads an immutable snapshot published at each
++ * minute roll.
++ */
++@DefaultQualifier(NonNull.class)
++public final class TaskCostTracker {
++    public static final int TICKS_PER_MINUTE = 1200;
++    /** Completed minutes kept; with the current one, the 15-minute window uses every slot. */
++    private static final int KEPT_MINUTES = 15;
++    private static final int SLOTS = KEPT_MINUTES + 1;
++    private static final double NANOS_PER_MS = 1_000_000.0;
++    private static final Comparator<Ranked<?>> ORDER = Comparator.comparingLong((Ranked<?> r) -> r.nanos()).reversed()
++        .thenComparing(r -> r.key().plugin().toLowerCase(Locale.ROOT))
++        .thenComparing(r -> r.key().taskClass());
++
++    // Main thread only.
++    private final Map<TaskKey, Acc> sync = new HashMap<>();
++    private final long[] slotTicks = new long[SLOTS];
++    private long minute;
++
++    // Published at each roll for other threads.
++    private volatile List<SyncLine> lastMinute = List.of();
++
++    private final Object asyncLock = new Object();
++    private long publishedMinute; // guarded by asyncLock; the main thread's minute as of the last roll
++    private final Map<TaskKey, Acc> async = new HashMap<>(); // guarded by asyncLock
++    private final Map<Integer, InFlight> inFlight = new HashMap<>(); // guarded by asyncLock
++
++    /** Records one finished main-thread run. Main thread only. */
++    public void sync(final TaskKey key, final int id, final long period, final long nanos, final boolean failed) {
++        Acc acc = this.sync.get(key);
++        if (acc == null) {
++            acc = new Acc();
++            this.sync.put(key, acc);
++        }
++        acc.record(this.minute, id, period, nanos, failed);
++    }
++
++    /** Records one finished async run. Any thread. */
++    public void async(final TaskKey key, final int id, final long period, final long nanos, final boolean failed) {
++        synchronized (this.asyncLock) {
++            Acc acc = this.async.get(key);
++            if (acc == null) {
++                acc = new Acc();
++                this.async.put(key, acc);
++            }
++            acc.record(this.publishedMinute, id, period, nanos, failed);
++        }
++    }
++
++    /**
++     * An async run of task {@code id} has started. Any thread. A repeating async task can overlap
++     * itself under one id; the first start is kept until every overlapping run has ended, so a stuck
++     * run is never hidden by quick ones after it.
++     */
++    public void asyncStart(final int id, final TaskKey key, final long nowNanos) {
++        synchronized (this.asyncLock) {
++            final @Nullable InFlight running = this.inFlight.get(id);
++            if (running != null && running.key.equals(key)) {
++                running.count++;
++            } else {
++                this.inFlight.put(id, new InFlight(key, nowNanos));
++            }
++        }
++    }
++
++    /** An async run of task {@code id} has ended (call in a {@code finally}). Any thread; unknown ids are ignored. */
++    public void asyncEnd(final int id) {
++        synchronized (this.asyncLock) {
++            final @Nullable InFlight running = this.inFlight.get(id);
++            if (running != null && --running.count <= 0) {
++                this.inFlight.remove(id);
++            }
++        }
++    }
++
++    /** Counts a server tick and rolls to a new minute every {@value #TICKS_PER_MINUTE} ticks. Main thread only. */
++    public void onTick() {
++        if (++this.slotTicks[slot(this.minute)] >= TICKS_PER_MINUTE) {
++            this.roll();
++        }
++    }
++
++    /** The costliest main-thread groups in the window, by total time. Main thread only. */
++    public List<SyncLine> topSync(final TaskWindow window, final int n) {
++        final long to = this.minute;
++        final long from = Math.max(0L, to - window.minutes());
++        long ticks = 0L;
++        for (long m = from; m <= to; m++) {
++            ticks += this.slotTicks[slot(m)];
++        }
++        final List<Ranked<SyncLine>> ranked = new ArrayList<>();
++        for (final Map.Entry<TaskKey, Acc> e : this.sync.entrySet()) {
++            final @Nullable Ranked<SyncLine> r = syncLine(e.getKey(), e.getValue(), from, to, ticks);
++            if (r != null) {
++                ranked.add(r);
++            }
++        }
++        return top(ranked, n);
++    }
++
++    /** The costliest async groups in the window, by total time, plus groups with a run in progress. Any thread. */
++    public List<AsyncLine> topAsync(final TaskWindow window, final int n, final long nowNanos) {
++        synchronized (this.asyncLock) {
++            final long to = this.publishedMinute;
++            final long from = Math.max(0L, to - window.minutes());
++            final Map<TaskKey, Long> oldestStart = new HashMap<>();
++            for (final InFlight running : this.inFlight.values()) {
++                oldestStart.merge(running.key, running.startNanos, Math::min);
++            }
++            final List<Ranked<AsyncLine>> ranked = new ArrayList<>();
++            for (final Map.Entry<TaskKey, Acc> e : this.async.entrySet()) {
++                final Acc acc = e.getValue();
++                final @Nullable Long start = oldestStart.remove(e.getKey());
++                final Totals t = acc.totals(from, to);
++                if (t.runs() == 0L && start == null) {
++                    continue;
++                }
++                final List<Integer> ids = acc.ids.since(from);
++                final double msPerRun = t.runs() == 0L ? 0.0 : t.nanos() / NANOS_PER_MS / t.runs();
++                final long runningFor = start == null ? 0L : Math.max(0L, nowNanos - start);
++                ranked.add(new Ranked<>(new AsyncLine(e.getKey(), ids, acc.period(ids), msPerRun, t.runs(), t.errors(), runningFor),
++                    e.getKey(), t.nanos()));
++            }
++            for (final Map.Entry<TaskKey, Long> e : oldestStart.entrySet()) { // in progress, nothing finished yet
++                ranked.add(new Ranked<>(new AsyncLine(e.getKey(), List.of(), 0L, 0.0, 0L, 0L, Math.max(0L, nowNanos - e.getValue())),
++                    e.getKey(), 0L));
++            }
++            return top(ranked, n);
++        }
++    }
++
++    /** The costliest main-thread groups in the last completed minute, for incident reports. Any thread. */
++    public List<SyncLine> lastMinuteTop(final int n) {
++        final List<SyncLine> all = this.lastMinute;
++        return all.size() <= n ? all : List.copyOf(all.subList(0, Math.max(0, n)));
++    }
++
++    private void roll() {
++        final long done = this.minute;
++        final long ticks = this.slotTicks[slot(done)];
++        final long oldestKept = done + 1 - KEPT_MINUTES; // the oldest minute the 15-minute window covers after this roll
++        final List<Ranked<SyncLine>> ranked = new ArrayList<>();
++        for (final Iterator<Map.Entry<TaskKey, Acc>> it = this.sync.entrySet().iterator(); it.hasNext(); ) {
++            final Map.Entry<TaskKey, Acc> e = it.next();
++            final Acc acc = e.getValue();
++            final @Nullable Ranked<SyncLine> r = syncLine(e.getKey(), acc, done, done, ticks);
++            if (r != null) {
++                ranked.add(r);
++            }
++            if (acc.lastMinute < oldestKept) {
++                it.remove();
++            } else {
++                acc.ids.dropBefore(oldestKept);
++            }
++        }
++        this.minute = done + 1;
++        this.slotTicks[slot(this.minute)] = 0L;
++        this.lastMinute = top(ranked, Integer.MAX_VALUE);
++        synchronized (this.asyncLock) {
++            this.publishedMinute = this.minute;
++            for (final Iterator<Acc> it = this.async.values().iterator(); it.hasNext(); ) {
++                final Acc acc = it.next();
++                if (acc.lastMinute < oldestKept) {
++                    it.remove();
++                } else {
++                    acc.ids.dropBefore(oldestKept);
++                }
++            }
++        }
++    }
++
++    private static @Nullable Ranked<SyncLine> syncLine(final TaskKey key, final Acc acc, final long from, final long to, final long ticks) {
++        final Totals t = acc.totals(from, to);
++        if (t.runs() == 0L) {
++            return null;
++        }
++        final List<Integer> ids = acc.ids.since(from);
++        return new Ranked<>(new SyncLine(key, ids, acc.period(ids), t.nanos() / NANOS_PER_MS / Math.max(1L, ticks), t.runs(), t.errors()),
++            key, t.nanos());
++    }
++
++    private static <L> List<L> top(final List<Ranked<L>> ranked, final int n) {
++        ranked.sort(ORDER);
++        final List<L> out = new ArrayList<>(Math.min(Math.max(0, n), ranked.size()));
++        for (int i = 0; i < ranked.size() && i < n; i++) {
++            out.add(ranked.get(i).line());
++        }
++        return List.copyOf(out);
++    }
++
++    private static int slot(final long minute) {
++        return (int) (minute % SLOTS);
++    }
++
++    private record Ranked<L>(L line, TaskKey key, long nanos) {
++    }
++
++    private record Totals(long nanos, long runs, long errors) {
++    }
++
++    private static final class InFlight {
++        final TaskKey key;
++        final long startNanos;
++        int count = 1;
++
++        InFlight(final TaskKey key, final long startNanos) {
++            this.key = key;
++            this.startNanos = startNanos;
++        }
++    }
++
++    /** One group's per-minute totals. Each slot holds the minute it was last written for and is cleared when reused. */
++    private static final class Acc {
++        final long[] slotMinute = new long[SLOTS];
++        final long[] nanos = new long[SLOTS];
++        final long[] runs = new long[SLOTS];
++        final long[] errors = new long[SLOTS];
++        final IdTable ids = new IdTable();
++        long lastMinute = -1L;
++        long repeatingPeriod;
++        long lastPeriod;
++
++        Acc() {
++            Arrays.fill(this.slotMinute, -1L);
++        }
++
++        void record(final long minute, final int id, final long period, final long nanos, final boolean failed) {
++            final int slot = slot(minute);
++            if (this.slotMinute[slot] != minute) {
++                this.slotMinute[slot] = minute;
++                this.nanos[slot] = 0L;
++                this.runs[slot] = 0L;
++                this.errors[slot] = 0L;
++            }
++            this.nanos[slot] += Math.max(0L, nanos);
++            this.runs[slot]++;
++            if (failed) {
++                this.errors[slot]++;
++            }
++            this.lastPeriod = period;
++            if (period > 0L) {
++                this.repeatingPeriod = period;
++                this.ids.put(id, minute);
++            }
++            this.lastMinute = minute;
++        }
++
++        Totals totals(final long from, final long to) {
++            long n = 0L;
++            long r = 0L;
++            long e = 0L;
++            for (long m = from; m <= to; m++) {
++                final int slot = slot(m);
++                if (this.slotMinute[slot] == m) {
++                    n += this.nanos[slot];
++                    r += this.runs[slot];
++                    e += this.errors[slot];
++                }
++            }
++            return new Totals(n, r, e);
++        }
++
++        /** The latest repeating period when repeating tasks ran in the window, else the latest (one-shot) period. */
++        long period(final List<Integer> idsInWindow) {
++            return idsInWindow.isEmpty() ? this.lastPeriod : this.repeatingPeriod;
++        }
++    }
++
++    /** Task id to the last minute it ran; open addressing on plain arrays, so recording a run never boxes. */
++    private static final class IdTable {
++        private int[] ids = new int[4];
++        private long[] minutes = new long[4];
++        private boolean[] used = new boolean[4];
++        private int size;
++
++        void put(final int id, final long minute) {
++            final int mask = this.ids.length - 1;
++            int i = hash(id) & mask;
++            while (this.used[i]) {
++                if (this.ids[i] == id) {
++                    this.minutes[i] = minute;
++                    return;
++                }
++                i = (i + 1) & mask;
++            }
++            this.used[i] = true;
++            this.ids[i] = id;
++            this.minutes[i] = minute;
++            if (++this.size * 2 > this.ids.length) {
++                this.rehash(this.ids.length * 2, Long.MIN_VALUE);
++            }
++        }
++
++        List<Integer> since(final long minute) {
++            final List<Integer> out = new ArrayList<>();
++            for (int i = 0; i < this.ids.length; i++) {
++                if (this.used[i] && this.minutes[i] >= minute) {
++                    out.add(this.ids[i]);
++                }
++            }
++            out.sort(null);
++            return out;
++        }
++
++        void dropBefore(final long minute) {
++            int live = 0;
++            for (int i = 0; i < this.ids.length; i++) {
++                if (this.used[i] && this.minutes[i] >= minute) {
++                    live++;
++                }
++            }
++            if (live == this.size) {
++                return;
++            }
++            int capacity = 4;
++            while (live * 2 > capacity) {
++                capacity *= 2;
++            }
++            this.rehash(capacity, minute);
++        }
++
++        private void rehash(final int capacity, final long keepFrom) {
++            final int[] oldIds = this.ids;
++            final long[] oldMinutes = this.minutes;
++            final boolean[] oldUsed = this.used;
++            this.ids = new int[capacity];
++            this.minutes = new long[capacity];
++            this.used = new boolean[capacity];
++            this.size = 0;
++            final int mask = capacity - 1;
++            for (int j = 0; j < oldIds.length; j++) {
++                if (oldUsed[j] && oldMinutes[j] >= keepFrom) {
++                    int i = hash(oldIds[j]) & mask;
++                    while (this.used[i]) {
++                        i = (i + 1) & mask;
++                    }
++                    this.used[i] = true;
++                    this.ids[i] = oldIds[j];
++                    this.minutes[i] = oldMinutes[j];
++                    this.size++;
++                }
++            }
++        }
++
++        private static int hash(final int id) {
++            final int h = id * 0x9E3779B9;
++            return h ^ (h >>> 16);
++        }
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/TaskKey.java b/src/main/java/com/swag617/spaper/ops/TaskKey.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a3f8adebc1eefebec27e369ebe40f226754ccdb
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/TaskKey.java
+@@ -0,0 +1,14 @@
++package com.swag617.spaper.ops;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * How scheduled task runs are grouped: the owning plugin's name and the task's class name as
++ * {@link Class#getName()} gives it (lambdas keep their hidden-class name here; {@link TaskNames}
++ * shortens it for display). Plugins that schedule a fresh one-shot task every tick land in one
++ * group instead of thousands.
++ */
++@DefaultQualifier(NonNull.class)
++public record TaskKey(String plugin, String taskClass) {
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/TaskNames.java b/src/main/java/com/swag617/spaper/ops/TaskNames.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9a1b90846655ea87394cac57f29100927f33a3c
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/TaskNames.java
+@@ -0,0 +1,30 @@
++package com.swag617.spaper.ops;
++
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Short task class names for people: no package, and no hidden-class suffix on lambdas. */
++@DefaultQualifier(NonNull.class)
++public final class TaskNames {
++    private static final String LAMBDA = "$$Lambda";
++
++    private TaskNames() {
++    }
++
++    /**
++     * {@code a.b.Foo$$Lambda/0x000001f2a} and {@code a.b.Foo$$Lambda$12/0x1} become
++     * {@code lambda in Foo}; {@code a.b.Foo$1} becomes {@code Foo$1}; {@code a.b.Foo} becomes {@code Foo}.
++     */
++    public static String display(final String className) {
++        final int lambda = className.indexOf(LAMBDA);
++        if (lambda >= 0) {
++            return "lambda in " + simple(className.substring(0, lambda));
++        }
++        final int hidden = className.indexOf('/');
++        return simple(hidden >= 0 ? className.substring(0, hidden) : className);
++    }
++
++    private static String simple(final String binaryName) {
++        return binaryName.substring(binaryName.lastIndexOf('.') + 1);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/TaskWindow.java b/src/main/java/com/swag617/spaper/ops/TaskWindow.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4381756cd51b4e2f8d103170ec98aba7c9774b64
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/TaskWindow.java
+@@ -0,0 +1,36 @@
++package com.swag617.spaper.ops;
++
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** The window {@code /spaper tasks [1m|15m]} covers. {@link #label()} is the command argument. */
++@DefaultQualifier(NonNull.class)
++public enum TaskWindow {
++    ONE_MINUTE("1m", 1), FIFTEEN_MINUTES("15m", 15);
++
++    private final String label;
++    private final int minutes;
++
++    TaskWindow(final String label, final int minutes) {
++        this.label = label;
++        this.minutes = minutes;
++    }
++
++    public String label() {
++        return this.label;
++    }
++
++    public int minutes() {
++        return this.minutes;
++    }
++
++    public static Optional<TaskWindow> parse(final String text) {
++        for (final TaskWindow w : values()) {
++            if (w.label.equalsIgnoreCase(text)) {
++                return Optional.of(w);
++            }
++        }
++        return Optional.empty();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/TasksView.java b/src/main/java/com/swag617/spaper/ops/TasksView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..adb00a9b535699b477beadceba3d767afd42d62e
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/TasksView.java
+@@ -0,0 +1,148 @@
++package com.swag617.spaper.ops;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Renders {@code /spaper tasks}. */
++@DefaultQualifier(NonNull.class)
++public final class TasksView {
++    public static final String TIMING_OFF = "Task timing is off (data.plugin-cost.enabled in spaper.yml).";
++    public static final String HOW_TO_PAUSE = "To pause one: /spaper tasks pause <id>";
++    private static final int EXTRA_IDS_SHOWN = 3;
++
++    private TasksView() {
++    }
++
++    private record Row(String id, String plugin, String name, String cost, String period, String notes) {
++    }
++
++    /**
++     * {@code pausedLines} are shown after the tables, each as {@code "Paused: " + line}; the host
++     * formats them like {@code #812 ExamplePlugin ExampleTask, since 12:01 by luke}. A line counts
++     * as repeating when its period is above 0; the id column shows its first id.
++     */
++    public static List<String> render(final TaskWindow window, final List<SyncLine> sync, final List<AsyncLine> async,
++                                      final List<String> pausedLines, final boolean costsOn) {
++        final List<String> out = new ArrayList<>();
++        if (costsOn) {
++            final List<Row> syncRows = new ArrayList<>(sync.size());
++            for (final SyncLine line : sync) {
++                syncRows.add(row(line.key(), line.repeatingIds(), line.period(), cost(line.msPerTick(), "tick"), line.runs(), line.errors(), 0L));
++            }
++            final List<Row> asyncRows = new ArrayList<>(async.size());
++            for (final AsyncLine line : async) {
++                asyncRows.add(row(line.key(), line.repeatingIds(), line.period(), cost(line.msPerRun(), "run"), line.runs(), line.errors(), line.runningForNanos()));
++            }
++            // Id, plugin, name and cost line up across both tables; the period column is sized per table.
++            final List<Row> all = new ArrayList<>(syncRows);
++            all.addAll(asyncRows);
++            final int[] widths = new int[4];
++            for (final Row r : all) {
++                widths[0] = Math.max(widths[0], r.id().length());
++                widths[1] = Math.max(widths[1], r.plugin().length());
++                widths[2] = Math.max(widths[2], r.name().length());
++                widths[3] = Math.max(widths[3], r.cost().length());
++            }
++            out.add("Scheduled tasks, " + span(window) + ". Main thread (these cost tick time):");
++            table(out, syncRows, widths, " No main-thread task runs in this window.");
++            out.add("Async (don't cost tick time):");
++            table(out, asyncRows, widths, " No async task runs in this window.");
++        } else {
++            out.add(TIMING_OFF);
++        }
++        for (final String paused : pausedLines) {
++            out.add("Paused: " + paused);
++        }
++        out.add(HOW_TO_PAUSE);
++        return out;
++    }
++
++    private static Row row(final TaskKey key, final List<Integer> ids, final long period, final String cost, final long runs,
++                           final long errors, final long runningForNanos) {
++        final boolean repeating = period > 0L;
++        final String name = TaskNames.display(key.taskClass());
++        final List<String> notes = new ArrayList<>(3);
++        if (runningForNanos > 0L) {
++            notes.add("running now for " + duration(runningForNanos));
++            if (errors > 0L) {
++                notes.add(count(errors, "error"));
++            }
++        } else if (repeating) {
++            notes.add(count(errors, "error"));
++        } else {
++            notes.add("can't be paused");
++            if (errors > 0L) {
++                notes.add(count(errors, "error"));
++            }
++        }
++        if (ids.size() > 1) {
++            notes.add(alsoIds(ids));
++        }
++        return new Row(ids.isEmpty() ? "" : "#" + ids.get(0), key.plugin(), repeating ? name : "one-shot (" + name + ")", cost,
++            repeating ? every(period) : count(runs, "run"), String.join(", ", notes));
++    }
++
++    private static void table(final List<String> out, final List<Row> rows, final int[] widths, final String empty) {
++        if (rows.isEmpty()) {
++            out.add(empty);
++            return;
++        }
++        int periodWidth = 0;
++        for (final Row r : rows) {
++            periodWidth = Math.max(periodWidth, r.period().length());
++        }
++        for (final Row r : rows) {
++            out.add(" " + pad(r.id(), widths[0]) + "  " + pad(r.plugin(), widths[1]) + "  " + pad(r.name(), widths[2])
++                + "  " + pad(r.cost(), widths[3]) + "  " + pad(r.period(), periodWidth) + "  " + r.notes());
++        }
++    }
++
++    /** "also #6" or "also #6, #7, #8 and 2 more". */
++    private static String alsoIds(final List<Integer> ids) {
++        final List<Integer> extra = ids.subList(1, ids.size());
++        final StringBuilder sb = new StringBuilder("also ");
++        for (int i = 0; i < Math.min(EXTRA_IDS_SHOWN, extra.size()); i++) {
++            sb.append(i == 0 ? "" : ", ").append('#').append(extra.get(i));
++        }
++        if (extra.size() > EXTRA_IDS_SHOWN) {
++            sb.append(" and ").append(extra.size() - EXTRA_IDS_SHOWN).append(" more");
++        }
++        return sb.toString();
++    }
++
++    private static String span(final TaskWindow window) {
++        return window.minutes() == 1 ? "last minute" : "last " + window.minutes() + " minutes";
++    }
++
++    private static String every(final long period) {
++        return period == 1L ? "every tick" : "every " + period + " ticks";
++    }
++
++    /** "3.21 ms/tick", "12 ms/run": two decimals under 10 ms, whole numbers from there. */
++    private static String cost(final double ms, final String per) {
++        return (ms >= 10.0 ? String.format(Locale.ROOT, "%,.0f", ms) : String.format(Locale.ROOT, "%.2f", ms)) + " ms/" + per;
++    }
++
++    private static String count(final long n, final String noun) {
++        return String.format(Locale.ROOT, "%,d %s%s", n, noun, n == 1L ? "" : "s");
++    }
++
++    /** "45s", "2m 10s", "2h 3m". */
++    private static String duration(final long nanos) {
++        final long s = Math.max(0L, nanos) / 1_000_000_000L;
++        if (s < 60L) {
++            return s + "s";
++        }
++        if (s < 3600L) {
++            return (s / 60L) + "m " + (s % 60L) + "s";
++        }
++        return (s / 3600L) + "h " + ((s % 3600L) / 60L) + "m";
++    }
++
++    private static String pad(final String s, final int width) {
++        return s.length() >= width ? s : s + " ".repeat(width - s.length());
++    }
++}
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index e8512b575765e223f3f568c43397fa33c6f3e8cc..86d3fcdcb5dca7669240cf81643e0a368fd11db5 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -455,6 +455,7 @@ public class CraftScheduler implements BukkitScheduler {
+         // Paper start
+         if (!this.isAsyncScheduler) {
+             this.asyncScheduler.mainThreadHeartbeat();
++            com.swag617.spaper.SPaperOps.onSchedulerTick(); // SPaper - operations: per-task cost
+         }
+         // Paper end
+         final List<CraftTask> temp = this.temp;
+@@ -473,10 +474,16 @@ public class CraftScheduler implements BukkitScheduler {
+                 try {
+                     // SPaper start - data: per-plugin tick cost (sync tasks, self time)
+                     com.swag617.spaper.SPaperData.costEnter();
++                    final long spaperStart = com.swag617.spaper.SPaperOps.taskTimingStart(); // SPaper - operations: per-task cost
++                    boolean spaperThrew = true;
+                     try {
+                         task.run();
++                        spaperThrew = false;
+                     } finally {
+                         com.swag617.spaper.SPaperData.costExit(task.getOwner().getName(), 1);
++                        if (spaperStart != 0L) {
++                            com.swag617.spaper.SPaperOps.taskRan(task, System.nanoTime() - spaperStart, spaperThrew); // SPaper - operations
++                        }
+                     }
+                     // SPaper end - data
+                 } catch (final Throwable throwable) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
+index 17680f112d0c7e7aee07e34477daa21ef2ddaa6f..e4dca4049b35689cbab13e151da632585c74fdbd 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
+@@ -113,6 +113,20 @@ public class CraftTask implements BukkitTask, Runnable { // Spigot
+         return (this.rTask != null) ? this.rTask.getClass() : ((this.cTask != null) ? this.cTask.getClass() : null);
+     }
+ 
++    // SPaper start - operations: per-task cost
++    /** Set on first timed run; (plugin, task class) never changes for a task. */
++    public com.swag617.spaper.ops.TaskKey spaperKey;
++
++    public String spaperTaskClass() {
++        final Class<?> taskClass = this.getTaskClass();
++        return taskClass != null ? taskClass.getName() : this.getClass().getName();
++    }
++
++    public long spaperPeriod() {
++        return this.period;
++    }
++    // SPaper end - operations
++
+     @Override
+     public boolean isCancelled() {
+         return (this.period == CraftTask.CANCEL);
+diff --git a/src/test/java/com/swag617/spaper/ops/TaskCostTrackerTest.java b/src/test/java/com/swag617/spaper/ops/TaskCostTrackerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..12b4d88a7f5ff4abd3134ef65e18df7748db2fd5
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/TaskCostTrackerTest.java
+@@ -0,0 +1,259 @@
++package com.swag617.spaper.ops;
++
++import java.lang.management.ManagementFactory;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicReference;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++class TaskCostTrackerTest {
++    private static final long MS = 1_000_000L;
++    private static final long HOUR = 3_600_000L * MS;
++    private static final int MINUTE_TICKS = 1200;
++    private static final TaskKey A = new TaskKey("ExamplePlugin", "com.example.ExampleTask");
++    private static final TaskKey B = new TaskKey("OtherPlugin", "com.other.Other$$Lambda/0x0000000801");
++    private static final TaskKey C = new TaskKey("ThirdPlugin", "com.third.Refresh");
++    private static final TaskKey DB = new TaskKey("DbPlugin", "com.db.SaveTask");
++
++    private final TaskCostTracker tracker = new TaskCostTracker();
++
++    private void ticks(final int n) {
++        for (int i = 0; i < n; i++) {
++            this.tracker.onTick();
++        }
++    }
++
++    private static List<TaskKey> keys(final List<SyncLine> lines) {
++        return lines.stream().map(SyncLine::key).toList();
++    }
++
++    private SyncLine only(final TaskWindow w) {
++        final List<SyncLine> lines = this.tracker.topSync(w, 10);
++        assertEquals(1, lines.size(), lines.toString());
++        return lines.get(0);
++    }
++
++    @Test
++    void msPerTickOverWindow() {
++        ticks(20);
++        for (int i = 0; i < 10; i++) {
++            this.tracker.sync(A, 5, 1L, 2 * MS, false);
++        }
++        assertEquals(1.0, only(TaskWindow.FIFTEEN_MINUTES).msPerTick(), 1e-9);
++        assertEquals(1.0, only(TaskWindow.ONE_MINUTE).msPerTick(), 1e-9);
++        assertEquals(10L, only(TaskWindow.FIFTEEN_MINUTES).runs());
++    }
++
++    @Test
++    void groupsByPluginAndClass() {
++        ticks(1);
++        this.tracker.sync(A, 6, 20L, MS, false);
++        this.tracker.sync(A, 5, 20L, MS, false);
++        this.tracker.sync(A, 5, 20L, MS, false);
++        final SyncLine line = only(TaskWindow.FIFTEEN_MINUTES);
++        assertEquals(A, line.key());
++        assertEquals(List.of(5, 6), line.repeatingIds());
++        assertEquals(20L, line.period());
++        assertEquals(3L, line.runs());
++
++        this.tracker.sync(new TaskKey("SomeoneElse", A.taskClass()), 7, 20L, MS, false);
++        assertEquals(2, this.tracker.topSync(TaskWindow.FIFTEEN_MINUTES, 10).size());
++    }
++
++    @Test
++    void oneShotHasNoIds() {
++        ticks(1);
++        for (int i = 0; i < 3; i++) {
++            this.tracker.sync(C, 100 + i, -1L, MS, false);
++        }
++        this.tracker.sync(C, 200, 0L, MS, false);
++        final SyncLine line = only(TaskWindow.FIFTEEN_MINUTES);
++        assertEquals(List.of(), line.repeatingIds());
++        assertTrue(line.period() <= 0L);
++        assertEquals(4L, line.runs());
++        assertEquals(4.0, line.msPerTick(), 1e-9);
++    }
++
++    @Test
++    void repeatingPeriodWinsOverOneShotsInTheSameGroup() {
++        ticks(1);
++        this.tracker.sync(C, 100, -1L, MS, false);
++        this.tracker.sync(C, 9, 40L, MS, false);
++        this.tracker.sync(C, 101, -1L, MS, false);
++        final SyncLine line = only(TaskWindow.ONE_MINUTE);
++        assertEquals(List.of(9), line.repeatingIds());
++        assertEquals(40L, line.period());
++    }
++
++    @Test
++    void errorsCounted() {
++        ticks(1);
++        this.tracker.sync(A, 5, 1L, MS, true);
++        this.tracker.sync(A, 5, 1L, MS, false);
++        this.tracker.sync(A, 5, 1L, MS, true);
++        final SyncLine line = only(TaskWindow.FIFTEEN_MINUTES);
++        assertEquals(2L, line.errors());
++        assertEquals(3L, line.runs());
++
++        this.tracker.async(DB, 90, 20L, MS, true);
++        assertEquals(1L, this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 5, 0L).get(0).errors());
++    }
++
++    @Test
++    void fifteenMinuteWindowDropsOldSlices() {
++        this.tracker.sync(A, 5, 1L, 1200 * MS, false); // minute 1
++        ticks(MINUTE_TICKS);
++        this.tracker.sync(A, 5, 1L, 2400 * MS, false); // minute 2
++        ticks(MINUTE_TICKS * 15); // 16 rolled minutes in all; the current one is empty
++
++        // Minutes 2 to 16 plus the empty current one: minute 1's 1200 ms is gone.
++        final SyncLine line = only(TaskWindow.FIFTEEN_MINUTES);
++        assertEquals(2400.0 / (15 * MINUTE_TICKS), line.msPerTick(), 1e-9);
++        assertEquals(1L, line.runs());
++        assertEquals(List.of(5), line.repeatingIds());
++        assertTrue(this.tracker.topSync(TaskWindow.ONE_MINUTE, 10).isEmpty());
++
++        ticks(MINUTE_TICKS); // minute 2 leaves the window too
++        assertTrue(this.tracker.topSync(TaskWindow.FIFTEEN_MINUTES, 10).isEmpty());
++    }
++
++    @Test
++    void oneMinuteWindowIsTheLastFullMinuteAndTheCurrentOne() {
++        this.tracker.sync(A, 5, 1L, 100 * MS, false); // minute 1
++        ticks(MINUTE_TICKS);
++        this.tracker.sync(A, 6, 1L, 300 * MS, false); // minute 2
++        ticks(MINUTE_TICKS);
++        ticks(600);
++        this.tracker.sync(A, 6, 1L, 300 * MS, false); // minute 3, half done
++
++        final SyncLine oneMinute = only(TaskWindow.ONE_MINUTE);
++        assertEquals(600.0 / (MINUTE_TICKS + 600), oneMinute.msPerTick(), 1e-9);
++        assertEquals(List.of(6), oneMinute.repeatingIds());
++        final SyncLine fifteen = only(TaskWindow.FIFTEEN_MINUTES);
++        assertEquals(700.0 / (2 * MINUTE_TICKS + 600), fifteen.msPerTick(), 1e-9);
++        assertEquals(List.of(5, 6), fifteen.repeatingIds());
++    }
++
++    @Test
++    void asyncRunningFor() {
++        this.tracker.async(DB, 90, 6000L, 12 * MS, false);
++        this.tracker.asyncStart(90, DB, 0L);
++        final AsyncLine running = this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 5, 2 * HOUR).get(0);
++        assertEquals(2 * HOUR, running.runningForNanos());
++        assertEquals(12.0, running.msPerRun(), 1e-9);
++        assertEquals(List.of(90), running.repeatingIds());
++        assertEquals(6000L, running.period());
++
++        this.tracker.asyncEnd(90);
++        assertEquals(0L, this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 5, 2 * HOUR).get(0).runningForNanos());
++    }
++
++    @Test
++    void longestInFlightRunCounts() {
++        this.tracker.async(DB, 90, 6000L, MS, false);
++        this.tracker.asyncStart(90, DB, 0L);
++        this.tracker.asyncStart(91, DB, HOUR);
++        assertEquals(2 * HOUR, this.tracker.topAsync(TaskWindow.ONE_MINUTE, 5, 2 * HOUR).get(0).runningForNanos());
++        this.tracker.asyncEnd(90);
++        assertEquals(HOUR, this.tracker.topAsync(TaskWindow.ONE_MINUTE, 5, 2 * HOUR).get(0).runningForNanos());
++
++        // A repeating async task can overlap itself under one id; the oldest start is kept until all its runs end.
++        this.tracker.asyncEnd(91);
++        this.tracker.asyncStart(90, DB, 0L);
++        this.tracker.asyncStart(90, DB, HOUR);
++        this.tracker.asyncEnd(90);
++        assertEquals(2 * HOUR, this.tracker.topAsync(TaskWindow.ONE_MINUTE, 5, 2 * HOUR).get(0).runningForNanos());
++        this.tracker.asyncEnd(90);
++        assertEquals(0L, this.tracker.topAsync(TaskWindow.ONE_MINUTE, 5, 2 * HOUR).get(0).runningForNanos());
++        this.tracker.asyncEnd(12345); // never started: ignored
++    }
++
++    @Test
++    void inFlightRunWithNoFinishedRunsIsListed() {
++        this.tracker.asyncStart(7, DB, 0L);
++        final List<AsyncLine> lines = this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 5, 5 * 60_000L * MS);
++        assertEquals(1, lines.size());
++        assertEquals(0L, lines.get(0).runs());
++        assertEquals(5 * 60_000L * MS, lines.get(0).runningForNanos());
++        this.tracker.asyncEnd(7);
++        assertTrue(this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 5, 5 * 60_000L * MS).isEmpty());
++    }
++
++    @Test
++    void topSortedByCost() {
++        ticks(1);
++        this.tracker.sync(A, 5, 1L, MS, false);
++        this.tracker.sync(B, 6, 1L, 3 * MS, false);
++        this.tracker.sync(C, 7, 1L, 2 * MS, false);
++        assertEquals(List.of(B, C, A), keys(this.tracker.topSync(TaskWindow.FIFTEEN_MINUTES, 10)));
++        assertEquals(List.of(B, C), keys(this.tracker.topSync(TaskWindow.FIFTEEN_MINUTES, 2)));
++
++        // Async ranks by total time, not time per run.
++        this.tracker.async(A, 1, 20L, 5 * MS, false);
++        for (int i = 0; i < 10; i++) {
++            this.tracker.async(B, 2, 20L, MS, false);
++        }
++        final List<AsyncLine> async = this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 5, 0L);
++        assertEquals(List.of(B, A), async.stream().map(AsyncLine::key).toList());
++        assertEquals(1.0, async.get(0).msPerRun(), 1e-9);
++        assertEquals(5.0, async.get(1).msPerRun(), 1e-9);
++        assertEquals(1, this.tracker.topAsync(TaskWindow.FIFTEEN_MINUTES, 1, 0L).size());
++    }
++
++    @Test
++    void lastMinuteTopPublishedOnRoll() throws InterruptedException {
++        this.tracker.sync(A, 5, 1L, 600 * MS, false);
++        this.tracker.sync(C, 6, -1L, 1200 * MS, false);
++        ticks(MINUTE_TICKS - 1);
++        assertTrue(this.tracker.lastMinuteTop(3).isEmpty());
++
++        ticks(1);
++        final List<SyncLine> top = this.tracker.lastMinuteTop(3);
++        assertEquals(List.of(C, A), keys(top));
++        assertEquals(1.0, top.get(0).msPerTick(), 1e-9);
++        assertEquals(0.5, top.get(1).msPerTick(), 1e-9);
++        assertEquals(List.of(5), top.get(1).repeatingIds());
++        assertEquals(List.of(C), keys(this.tracker.lastMinuteTop(1)));
++        assertThrows(UnsupportedOperationException.class, () -> top.add(top.get(0)));
++
++        // Work in the new minute shows up only at the next roll.
++        this.tracker.sync(B, 7, 1L, 5000 * MS, false);
++        assertEquals(List.of(C, A), keys(this.tracker.lastMinuteTop(3)));
++
++        final AtomicReference<List<SyncLine>> seen = new AtomicReference<>();
++        final Thread other = new Thread(() -> seen.set(this.tracker.lastMinuteTop(3)));
++        other.start();
++        other.join();
++        assertEquals(top, seen.get());
++
++        ticks(MINUTE_TICKS);
++        assertEquals(List.of(B), keys(this.tracker.lastMinuteTop(3)));
++    }
++
++    @Test
++    void syncRunsDoNotAllocate() {
++        assumeTrue(ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean);
++        final com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
++        assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled());
++        final TaskKey[] keys = new TaskKey[20];
++        for (int k = 0; k < keys.length; k++) {
++            keys[k] = new TaskKey("Plugin" + k, "com.example.Task" + k);
++        }
++        ticks(1);
++        for (int i = 0; i < 20_000; i++) { // warm up: creates the accumulators and id tables
++            this.tracker.sync(keys[i % keys.length], 1000 + i % 200, 1L, 1_000L, i % 7 == 0);
++        }
++        final long tid = Thread.currentThread().threadId();
++        final long before = threads.getThreadAllocatedBytes(tid);
++        final int runs = 200_000;
++        for (int i = 0; i < runs; i++) {
++            this.tracker.sync(keys[i % keys.length], 1000 + i % 200, 1L, 1_000L, i % 7 == 0);
++        }
++        final long allocated = threads.getThreadAllocatedBytes(tid) - before;
++        assertTrue(allocated < runs / 10, "allocated " + allocated + " bytes for " + runs + " runs");
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/TaskNamesTest.java b/src/test/java/com/swag617/spaper/ops/TaskNamesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3ff5fb515f99082db5d66b9ecbc0e68add08428
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/TaskNamesTest.java
+@@ -0,0 +1,33 @@
++package com.swag617.spaper.ops;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class TaskNamesTest {
++    @Test
++    void hiddenClassLambda() {
++        assertEquals("lambda in Foo", TaskNames.display("a.b.Foo$$Lambda/0x000001f2a"));
++    }
++
++    @Test
++    void numberedLambda() {
++        assertEquals("lambda in Foo", TaskNames.display("a.b.Foo$$Lambda$12/0x1"));
++    }
++
++    @Test
++    void anonymousClassKeepsItsNumber() {
++        assertEquals("Foo$1", TaskNames.display("a.b.Foo$1"));
++    }
++
++    @Test
++    void packageStripped() {
++        assertEquals("Foo", TaskNames.display("a.b.Foo"));
++        assertEquals("Foo", TaskNames.display("Foo"));
++    }
++
++    @Test
++    void lambdaInNestedClass() {
++        assertEquals("lambda in Outer$Inner", TaskNames.display("a.b.Outer$Inner$$Lambda/0x0000000801234"));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/TaskWindowTest.java b/src/test/java/com/swag617/spaper/ops/TaskWindowTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c07d1937ca8dd5ee7b015e970d598d3cc49f81e
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/TaskWindowTest.java
+@@ -0,0 +1,26 @@
++package com.swag617.spaper.ops;
++
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class TaskWindowTest {
++    @Test
++    void parse() {
++        assertEquals(Optional.of(TaskWindow.ONE_MINUTE), TaskWindow.parse("1m"));
++        assertEquals(Optional.of(TaskWindow.FIFTEEN_MINUTES), TaskWindow.parse("15m"));
++        assertEquals(Optional.of(TaskWindow.FIFTEEN_MINUTES), TaskWindow.parse("15M"));
++        for (final String other : new String[] {"", "5m", "1h", "60m", "15", "m", " 1m", "one"}) {
++            assertEquals(Optional.empty(), TaskWindow.parse(other), other);
++        }
++    }
++
++    @Test
++    void labelsAndMinutes() {
++        assertEquals("1m", TaskWindow.ONE_MINUTE.label());
++        assertEquals(1, TaskWindow.ONE_MINUTE.minutes());
++        assertEquals("15m", TaskWindow.FIFTEEN_MINUTES.label());
++        assertEquals(15, TaskWindow.FIFTEEN_MINUTES.minutes());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/TasksViewTest.java b/src/test/java/com/swag617/spaper/ops/TasksViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f50b8a0948f88d0038bc5192987ffbee2cf9210
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/TasksViewTest.java
+@@ -0,0 +1,139 @@
++package com.swag617.spaper.ops;
++
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class TasksViewTest {
++    private static final long MINUTE_NANOS = 60_000_000_000L;
++    private static final long HOURS_3 = 3 * 60 * MINUTE_NANOS;
++    private static final TaskKey EXAMPLE = new TaskKey("ExamplePlugin", "com.example.ExampleTask");
++    private static final TaskKey OTHER = new TaskKey("OtherPlugin", "com.other.Other$$Lambda/0x0000000801");
++    private static final TaskKey THIRD = new TaskKey("ThirdPlugin", "com.third.Refresh");
++    private static final TaskKey DB = new TaskKey("DbPlugin", "com.db.SaveTask");
++    private static final String HEADER = "Scheduled tasks, last 15 minutes. Main thread (these cost tick time):";
++    private static final String LAST = "To pause one: /spaper tasks pause <id>";
++
++    private static SyncLine every(final int id, final long period) {
++        return new SyncLine(EXAMPLE, List.of(id), period, 1.0, 100L, 0L);
++    }
++
++    private static SyncLine oneShot(final long runs, final long errors) {
++        return new SyncLine(THIRD, List.of(), -1L, 0.10, runs, errors);
++    }
++
++    private static AsyncLine save(final long runningForNanos) {
++        return new AsyncLine(DB, List.of(90), 6000L, 12.0, 3L, 0L, runningForNanos);
++    }
++
++    private static List<String> render(final List<SyncLine> sync, final List<AsyncLine> async) {
++        return TasksView.render(TaskWindow.FIFTEEN_MINUTES, sync, async, List.of(), true);
++    }
++
++    @Test
++    void specSample() {
++        final List<SyncLine> sync = List.of(
++            new SyncLine(EXAMPLE, List.of(812), 1L, 3.21, 24_000L, 0L),
++            new SyncLine(OTHER, List.of(77), 20L, 0.40, 1_200L, 120L),
++            new SyncLine(THIRD, List.of(), -1L, 0.10, 1_204L, 0L));
++        final List<AsyncLine> async = List.of(save((2 * 60 + 3) * MINUTE_NANOS + 17_000_000_000L));
++        assertEquals(List.of(
++                HEADER,
++                " #812  ExamplePlugin  ExampleTask         3.21 ms/tick  every tick      0 errors",
++                " #77   OtherPlugin    lambda in Other     0.40 ms/tick  every 20 ticks  120 errors",
++                "       ThirdPlugin    one-shot (Refresh)  0.10 ms/tick  1,204 runs      can't be paused",
++                "Async (don't cost tick time):",
++                " #90   DbPlugin       SaveTask            12 ms/run     every 6000 ticks  running now for 2h 3m",
++                "Paused: #812 ExamplePlugin ExampleTask, since 12:01 by luke",
++                LAST),
++            TasksView.render(TaskWindow.FIFTEEN_MINUTES, sync, async, List.of("#812 ExamplePlugin ExampleTask, since 12:01 by luke"), true));
++    }
++
++    @Test
++    void periodWording() {
++        assertTrue(render(List.of(every(1, 1L)), List.of()).get(1).contains("every tick"));
++        assertTrue(render(List.of(every(1, 20L)), List.of()).get(1).contains("every 20 ticks"));
++        final String oneShot = render(List.of(oneShot(1_204L, 0L)), List.of()).get(1);
++        assertTrue(oneShot.contains("1,204 runs"), oneShot);
++        assertTrue(oneShot.contains("can't be paused"), oneShot);
++        assertTrue(oneShot.contains("one-shot (Refresh)"), oneShot);
++        assertFalse(oneShot.contains("#"), oneShot);
++    }
++
++    @Test
++    void oneShotErrorsStillShown() {
++        assertTrue(render(List.of(oneShot(9L, 3L)), List.of()).get(1).endsWith("can't be paused, 3 errors"));
++    }
++
++    @Test
++    void costsOff() {
++        final List<String> lines = TasksView.render(TaskWindow.FIFTEEN_MINUTES, List.of(every(1, 1L)), List.of(save(0L)),
++            List.of("#812 ExamplePlugin ExampleTask, since 12:01 by luke"), false);
++        assertEquals(List.of(
++            "Task timing is off (data.plugin-cost.enabled in spaper.yml).",
++            "Paused: #812 ExamplePlugin ExampleTask, since 12:01 by luke",
++            LAST), lines);
++    }
++
++    @Test
++    void header() {
++        assertEquals(HEADER, render(List.of(every(1, 1L)), List.of()).get(0));
++        assertEquals("Scheduled tasks, last minute. Main thread (these cost tick time):",
++            TasksView.render(TaskWindow.ONE_MINUTE, List.of(), List.of(), List.of(), true).get(0));
++    }
++
++    @Test
++    void lastLine() {
++        final List<String> lines = render(List.of(every(1, 1L)), List.of(save(0L)));
++        assertEquals(LAST, lines.get(lines.size() - 1));
++    }
++
++    @Test
++    void emptyWindow() {
++        assertEquals(List.of(
++            HEADER,
++            " No main-thread task runs in this window.",
++            "Async (don't cost tick time):",
++            " No async task runs in this window.",
++            LAST), render(List.of(), List.of()));
++    }
++
++    @Test
++    void asyncRunningNow() {
++        final String running = render(List.of(), List.of(save((2 * 60 + 3) * MINUTE_NANOS))).get(3);
++        assertTrue(running.contains("running now for 2h 3m"), running);
++        assertTrue(render(List.of(), List.of(save(150_000_000_000L))).get(3).endsWith("running now for 2m 30s"));
++        assertTrue(render(List.of(), List.of(save(45_000_000_000L))).get(3).endsWith("running now for 45s"));
++        final String idle = render(List.of(), List.of(save(0L))).get(3);
++        assertFalse(idle.contains("running now"), idle);
++        assertTrue(idle.endsWith("0 errors"), idle);
++    }
++
++    @Test
++    void groupWithSeveralIds() {
++        final String two = render(List.of(new SyncLine(EXAMPLE, List.of(5, 6), 1L, 1.0, 10L, 0L)), List.of()).get(1);
++        assertTrue(two.startsWith(" #5  "), two);
++        assertTrue(two.endsWith("0 errors, also #6"), two);
++        final String many = render(List.of(new SyncLine(EXAMPLE, List.of(5, 6, 7, 8, 9, 10), 1L, 1.0, 10L, 0L)), List.of()).get(1);
++        assertTrue(many.endsWith("0 errors, also #6, #7, #8 and 2 more"), many);
++    }
++
++    @Test
++    void largeCostsLoseTheirDecimals() {
++        final String line = render(List.of(new SyncLine(EXAMPLE, List.of(5), 1L, 1234.5, 10L, 0L)), List.of()).get(1);
++        assertTrue(line.contains("1,235 ms/tick"), line);
++    }
++
++    @Test
++    void noDashesInCopy() {
++        final List<String> all = new ArrayList<>(render(List.of(every(1, 1L), oneShot(3L, 1L)), List.of(save(HOURS_3))));
++        all.addAll(TasksView.render(TaskWindow.ONE_MINUTE, List.of(), List.of(), List.of(), false));
++        for (final String line : all) {
++            assertFalse(line.contains("\u2014") || line.contains("\u2013"), line);
++        }
++    }
++}
