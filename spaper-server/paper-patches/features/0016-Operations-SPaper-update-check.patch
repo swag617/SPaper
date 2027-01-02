@@ -1,0 +1,1058 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:06:18 -0500
+Subject: [PATCH] Operations: SPaper update check
+
+
+diff --git a/src/main/java/com/destroystokyo/paper/PaperVersionFetcher.java b/src/main/java/com/destroystokyo/paper/PaperVersionFetcher.java
+index 602d3ce2cd16405f35453ce12a207b70312a4a8a..a53ae23c55ade9639179a3efe766c1b61a5b0617 100644
+--- a/src/main/java/com/destroystokyo/paper/PaperVersionFetcher.java
++++ b/src/main/java/com/destroystokyo/paper/PaperVersionFetcher.java
+@@ -65,6 +65,11 @@ public class PaperVersionFetcher implements VersionFetcher {
+     }
+ 
+     public static void getUpdateStatusStartupMessage() {
++        // SPaper start - operations: SPaper checks its own releases (SPaperOps) instead of papermc.io
++        if (com.swag617.spaper.SPaperOps.replacesPaperUpdateCheck()) {
++            return;
++        }
++        // SPaper end - operations
+         int distance = DISTANCE_ERROR;
+ 
+         final OptionalInt buildNumber = BUILD_INFO.buildNumber();
+@@ -107,6 +112,11 @@ public class PaperVersionFetcher implements VersionFetcher {
+     }
+ 
+     private static Component getUpdateStatusMessage() {
++        // SPaper start - operations: report SPaper's own update status
++        if (com.swag617.spaper.SPaperOps.replacesPaperUpdateCheck()) {
++            return com.swag617.spaper.SPaperOps.versionMessage();
++        }
++        // SPaper end - operations
+         int distance = DISTANCE_ERROR;
+ 
+         final OptionalInt buildNumber = PaperVersionFetcher.BUILD_INFO.buildNumber();
+diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bdadb2662a125dd4724a52d011e3e508d5eb77c
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/SPaperOps.java
+@@ -0,0 +1,211 @@
++package com.swag617.spaper;
++
++import com.swag617.spaper.compat.CompatKnownIssues;
++import com.swag617.spaper.compat.CompatScanner;
++import com.swag617.spaper.compat.McVersion;
++import com.swag617.spaper.compat.PluginTarget;
++import com.swag617.spaper.compat.TargetScan;
++import com.swag617.spaper.compat.TargetScanner;
++import com.swag617.spaper.ops.ReleaseClient;
++import com.swag617.spaper.ops.SPaperRelease;
++import com.swag617.spaper.ops.UpdateChoice;
++import com.swag617.spaper.ops.UpdateMessages;
++import com.swag617.spaper.ops.UpdateMode;
++import com.swag617.spaper.ops.UpdatePolicy;
++import com.swag617.spaper.ops.UpdateStatus;
++import com.swag617.spaper.ops.UpdateStatus.CheckResult;
++import io.papermc.paper.ServerBuildInfo;
++import java.io.File;
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.time.Duration;
++import java.time.ZoneId;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import java.util.OptionalInt;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Consumer;
++import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.format.NamedTextColor;
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++import org.bukkit.Bukkit;
++import org.bukkit.plugin.Plugin;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * SPaper's host for the self-contained {@code com.swag617.spaper.ops} package: runs the update
++ * check on its own thread and answers the update commands. Nothing here lets an exception escape
++ * into startup or a tick.
++ */
++@DefaultQualifier(NonNull.class)
++public final class SPaperOps {
++    private static final Logger LOG = LogManager.getLogger("SPaper");
++    private static final URI DEFAULT_RELEASES = URI.create("https://api.github.com/repos/swag617/SPaper/releases?per_page=30");
++    private static final long FIRST_CHECK_SECONDS = 60L;
++    private static final long CHECK_EVERY_HOURS = 6L;
++
++    private record PluginJar(String name, String version, @Nullable File jar) {
++    }
++
++    private static volatile @Nullable ScheduledExecutorService thread;
++    private static volatile @Nullable CheckResult last;
++    private static volatile List<PluginJar> plugins = List.of();
++    private static volatile boolean announced;
++    private static volatile int announcedBuild;
++    private static volatile boolean newerLineAnnounced;
++    private static volatile boolean warned;
++
++    private SPaperOps() {
++    }
++
++    /** Main thread, once startup is complete: snapshot the plugins and schedule the checks. */
++    public static void onStartupComplete() {
++        try {
++            final List<PluginJar> jars = new ArrayList<>();
++            for (final Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
++                jars.add(new PluginJar(plugin.getName(), plugin.getPluginMeta().getVersion(), CompatScanner.resolveJarFile(plugin)));
++            }
++            plugins = List.copyOf(jars);
++            if (offReason().isPresent()) {
++                return;
++            }
++            final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
++                final Thread t = new Thread(r, "SPaper Update");
++                t.setDaemon(true);
++                return t;
++            });
++            thread = executor;
++            executor.scheduleWithFixedDelay(() -> check(false, line -> { }), FIRST_CHECK_SECONDS, CHECK_EVERY_HOURS * 3600L, TimeUnit.SECONDS);
++        } catch (final RuntimeException | LinkageError e) {
++            LOG.warn("Update checks failed to start", e);
++        }
++    }
++
++    /** Paper's own update check and its papermc.io messages are replaced by SPaper's. */
++    public static boolean replacesPaperUpdateCheck() {
++        return true;
++    }
++
++    /** {@code /spaper update check}: runs a check now, off the main thread; {@code reply} may be called from that thread. */
++    public static void checkNow(final Consumer<String> reply) {
++        final Optional<String> off = offReason();
++        if (off.isPresent()) {
++            reply.accept("Update checks are off: " + off.get() + ".");
++            return;
++        }
++        final @Nullable ScheduledExecutorService executor = thread;
++        if (executor == null) {
++            reply.accept("Update checks haven't started yet; try again once startup is complete.");
++            return;
++        }
++        executor.execute(() -> check(true, reply));
++    }
++
++    public static List<String> statusLines() {
++        return status().render();
++    }
++
++    public static Component versionMessage() {
++        final UpdateStatus status = status();
++        return Component.text(status.versionLine(), status.upToDate() ? NamedTextColor.GREEN : NamedTextColor.YELLOW);
++    }
++
++    private static UpdateStatus status() {
++        return new UpdateStatus(running().orElse(McVersion.parse("1.0").orElseThrow()), build(), mode(), offReason(), last,
++            List.of(), List.of("/spaper update check"), ZoneId.systemDefault());
++    }
++
++    private static void check(final boolean manual, final Consumer<String> reply) {
++        final Optional<McVersion> running = running();
++        final OptionalInt build = build();
++        if (running.isEmpty() || build.isEmpty()) {
++            return;
++        }
++        try {
++            final HttpClient client = HttpClient.newBuilder()
++                .connectTimeout(Duration.ofSeconds(10))
++                .followRedirects(HttpClient.Redirect.NORMAL)
++                .build();
++            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), client,
++                "SPaper/" + running.get() + "-" + build.getAsInt()).fetch();
++            final UpdateChoice choice = UpdateChoice.pick(releases, running.get(), build.getAsInt());
++            last = new CheckResult(System.currentTimeMillis(), choice, null);
++            final List<String> lines = UpdateMessages.firstCheck(choice, running.get(), build.getAsInt(), mode());
++            final @Nullable SPaperRelease update = choice.update();
++            if (!announced || (update != null && update.build() != announcedBuild)) {
++                announced = true;
++                announcedBuild = update == null ? 0 : update.build();
++                lines.forEach(LOG::info);
++            }
++            if (manual) {
++                lines.forEach(reply);
++            }
++            final @Nullable SPaperRelease newer = choice.newerLine();
++            if (newer != null && !newerLineAnnounced) {
++                newerLineAnnounced = true;
++                UpdateMessages.newerLine(newer).forEach(LOG::info);
++                LOG.info(UpdateMessages.targetSummary(newer.minecraft(), targetScan(running.get(), newer.minecraft())));
++            }
++        } catch (final IOException e) {
++            final @Nullable CheckResult previous = last;
++            final String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
++            last = new CheckResult(System.currentTimeMillis(), previous == null ? null : previous.choice(), reason);
++            if (!warned) {
++                warned = true;
++                LOG.warn(UpdateMessages.checkFailed(reason));
++            }
++            if (manual) {
++                reply.accept(UpdateMessages.checkFailed(reason));
++            }
++        } catch (final RuntimeException e) {
++            LOG.warn("Update check failed", e);
++        }
++    }
++
++    private static List<PluginTarget> targetScan(final McVersion running, final McVersion target) {
++        final List<PluginTarget> results = new ArrayList<>();
++        for (final PluginJar p : plugins) {
++            final @Nullable File jar = p.jar();
++            final TargetScan scan = jar == null || !jar.isFile()
++                ? TargetScan.failed("not a plugin jar SPaper can read")
++                : TargetScanner.scanJar(jar);
++            results.add(new PluginTarget(p.name(), p.version(), CompatKnownIssues.matchingTarget(p.name(), target),
++                TargetScanner.evaluate(scan, running, target), scan.error()));
++        }
++        return results;
++    }
++
++    private static URI releasesUrl() {
++        final @Nullable String override = System.getProperty("spaper.update.releases-url");
++        return override == null || override.isBlank() ? DEFAULT_RELEASES : URI.create(override.trim());
++    }
++
++    static UpdateMode mode() {
++        return UpdateMode.parse(SPaperConfig.operationsAutoUpdateMode).orElse(UpdateMode.NOTIFY);
++    }
++
++    private static Optional<String> offReason() {
++        boolean paperChecker = true;
++        try {
++            paperChecker = io.papermc.paper.configuration.GlobalConfiguration.get().updateChecker.enabled;
++        } catch (final RuntimeException ignored) {
++            // configuration not loaded (tests, very early startup): treat as enabled
++        }
++        return UpdatePolicy.offReason(mode(), build(), paperChecker, System.getProperty("paper.disableStartupVersionCheck") != null);
++    }
++
++    private static OptionalInt build() {
++        return ServerBuildInfo.buildInfo().buildNumber();
++    }
++
++    private static Optional<McVersion> running() {
++        return McVersion.parse(Bukkit.getMinecraftVersion());
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 4786ee6014bc0e91ffac613368015ed00522e3f4..1fd6ce053c8e0dabc9c1b1fcb6f53aa43746a9b0 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -61,8 +61,8 @@ public final class SPaperCommand extends Command {
+     public SPaperCommand(final String name) {
+         super(name);
+         this.description = "SPaper related commands";
+-        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes|hotspots";
+-        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes" + ";" + BASE_PERM + ".hotspots");
++        this.usageMessage = "/spaper health|compatcheck|errors|report|history|plugins|incidents|io|changes|hotspots|update";
++        this.setPermission(BASE_PERM + ";" + BASE_PERM + ".health" + ";" + BASE_PERM + ".compatcheck" + ";" + BASE_PERM + ".errors" + ";" + BASE_PERM + ".report" + ";" + BASE_PERM + ".history" + ";" + BASE_PERM + ".plugins" + ";" + BASE_PERM + ".incidents" + ";" + BASE_PERM + ".io" + ";" + BASE_PERM + ".changes" + ";" + BASE_PERM + ".hotspots" + ";" + BASE_PERM + ".update");
+         final PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+         pluginManager.addPermission(new Permission(BASE_PERM, PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".health", PermissionDefault.OP));
+@@ -75,6 +75,7 @@ public final class SPaperCommand extends Command {
+         pluginManager.addPermission(new Permission(BASE_PERM + ".io", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".changes", PermissionDefault.OP));
+         pluginManager.addPermission(new Permission(BASE_PERM + ".hotspots", PermissionDefault.OP));
++        pluginManager.addPermission(new Permission(BASE_PERM + ".update", PermissionDefault.OP));
+     }
+ 
+     private static boolean testPermission(final CommandSender sender, final String permission) {
+@@ -125,6 +126,18 @@ public final class SPaperCommand extends Command {
+             if ("hotspots".startsWith(partial)) {
+                 completions.add("hotspots");
+             }
++            if ("update".startsWith(partial)) {
++                completions.add("update");
++            }
++            return completions;
++        }
++        if (args.length == 2 && args[0].equalsIgnoreCase("update")) {
++            final List<String> completions = new ArrayList<>(4);
++            for (final String sub : UPDATE_SUBCOMMANDS) {
++                if (sub.startsWith(args[1].toLowerCase(Locale.ROOT))) {
++                    completions.add(sub);
++                }
++            }
+             return completions;
+         }
+         if (args.length == 2 && args[0].equalsIgnoreCase("incidents")) {
+@@ -174,6 +187,13 @@ public final class SPaperCommand extends Command {
+             return false;
+         }
+ 
++        if (args[0].equalsIgnoreCase("update")) {
++            if (!testPermission(sender, BASE_PERM + ".update")) {
++                return true;
++            }
++            return this.executeUpdate(sender, args);
++        }
++
+         if (args[0].equalsIgnoreCase("health")) {
+             if (!testPermission(sender, BASE_PERM + ".health")) {
+                 return true;
+@@ -467,6 +487,27 @@ public final class SPaperCommand extends Command {
+      * {@code compatcheck --target}: plugin names, versions and jar files are captured on the calling
+      * thread; reading jars happens on a background thread, then the reply hops back to the main thread.
+      */
++    private static final List<String> UPDATE_SUBCOMMANDS = List.of("check");
++
++    private boolean executeUpdate(final CommandSender sender, final String[] args) {
++        if (args.length == 1) {
++            final List<String> lines = com.swag617.spaper.SPaperOps.statusLines();
++            for (int i = 0; i < lines.size(); i++) {
++                sender.sendMessage(text(lines.get(i), i == 0 ? GOLD : GRAY));
++            }
++            return true;
++        }
++        final MinecraftServer server = MinecraftServer.getServer();
++        final java.util.function.Consumer<String> reply = line -> server.execute(() -> sender.sendMessage(text(line, GRAY)));
++        if (args.length == 2 && args[1].equalsIgnoreCase("check")) {
++            sender.sendMessage(text("Checking GitHub for SPaper updates...", GRAY));
++            com.swag617.spaper.SPaperOps.checkNow(reply);
++            return true;
++        }
++        sender.sendMessage(text("Usage: /spaper update [" + String.join("|", UPDATE_SUBCOMMANDS) + "]", RED));
++        return true;
++    }
++
+     private boolean executeCompatCheckTarget(final CommandSender sender, final McVersion running, final McVersion target) {
+         final Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
+         sender.sendMessage(text("Scanning " + plugins.length + " plugin jar(s) for Minecraft " + target + "...", GRAY));
+diff --git a/src/main/java/com/swag617/spaper/ops/ReleaseClient.java b/src/main/java/com/swag617/spaper/ops/ReleaseClient.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffff75ad8b5a526ed094faddc96ccfaf83d00ce4
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/ReleaseClient.java
+@@ -0,0 +1,50 @@
++package com.swag617.spaper.ops;
++
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.net.http.HttpTimeoutException;
++import java.time.Duration;
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Fetches SPaper's public release list. Sends nothing but the request and a User-Agent. */
++@DefaultQualifier(NonNull.class)
++public final class ReleaseClient {
++    public static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
++
++    private final URI url;
++    private final HttpClient client;
++    private final String userAgent;
++
++    public ReleaseClient(final URI url, final HttpClient client, final String userAgent) {
++        this.url = url;
++        this.client = client;
++        this.userAgent = userAgent;
++    }
++
++    public List<SPaperRelease> fetch() throws IOException {
++        final HttpRequest request = HttpRequest.newBuilder(this.url)
++            .timeout(REQUEST_TIMEOUT)
++            .header("Accept", "application/vnd.github+json")
++            .header("User-Agent", this.userAgent)
++            .GET()
++            .build();
++        final HttpResponse<String> response;
++        try {
++            response = this.client.send(request, HttpResponse.BodyHandlers.ofString());
++        } catch (final HttpTimeoutException e) {
++            throw new IOException("timed out", e);
++        } catch (final InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new IOException("interrupted", e);
++        }
++        if (response.statusCode() != 200) {
++            throw new IOException("GitHub answered HTTP " + response.statusCode());
++        }
++        return ReleaseList.parse(response.body());
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/ReleaseList.java b/src/main/java/com/swag617/spaper/ops/ReleaseList.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcf58f6a129e42eff02c40d6ebc7a71355bc4d2d
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/ReleaseList.java
+@@ -0,0 +1,98 @@
++package com.swag617.spaper.ops;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParseException;
++import com.google.gson.JsonParser;
++import com.swag617.spaper.compat.McVersion;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Optional;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Reads GitHub's release list. A release counts when it is not a draft or prerelease, its tag is
++ * {@code v<mc>-build.<N>}, and it has a {@code spaper-paperclip-<mc>.build.<N>-*.jar} asset with a
++ * {@code sha256:} digest. Everything else is skipped silently.
++ */
++@DefaultQualifier(NonNull.class)
++public final class ReleaseList {
++    private static final Pattern TAG = Pattern.compile("^v(\\d+(?:\\.\\d+){1,2})-build\\.(\\d+)$");
++
++    private ReleaseList() {
++    }
++
++    public static List<SPaperRelease> parse(final String json) throws IOException {
++        final JsonArray array;
++        try {
++            final JsonElement root = JsonParser.parseString(json);
++            if (!root.isJsonArray()) {
++                throw new IOException("unexpected answer from GitHub (not a release list)");
++            }
++            array = root.getAsJsonArray();
++        } catch (final JsonParseException | IllegalStateException e) {
++            throw new IOException("unreadable answer from GitHub: " + e.getMessage(), e);
++        }
++        final List<SPaperRelease> out = new ArrayList<>();
++        for (final JsonElement element : array) {
++            if (element.isJsonObject()) {
++                release(element.getAsJsonObject()).ifPresent(out::add);
++            }
++        }
++        return out;
++    }
++
++    private static Optional<SPaperRelease> release(final JsonObject o) {
++        if (bool(o, "draft") || bool(o, "prerelease")) {
++            return Optional.empty();
++        }
++        final Matcher tag = TAG.matcher(string(o, "tag_name"));
++        if (!tag.matches()) {
++            return Optional.empty();
++        }
++        final Optional<McVersion> mc = McVersion.parse(tag.group(1));
++        final int build;
++        try {
++            build = Integer.parseInt(tag.group(2));
++        } catch (final NumberFormatException e) {
++            return Optional.empty();
++        }
++        if (mc.isEmpty() || !o.has("assets") || !o.get("assets").isJsonArray()) {
++            return Optional.empty();
++        }
++        final String prefix = "spaper-paperclip-" + tag.group(1) + ".build." + build + "-";
++        for (final JsonElement a : o.getAsJsonArray("assets")) {
++            if (!a.isJsonObject()) {
++                continue;
++            }
++            final JsonObject asset = a.getAsJsonObject();
++            final String name = string(asset, "name");
++            final String digest = string(asset, "digest");
++            final String url = string(asset, "browser_download_url");
++            if (!name.startsWith(prefix) || !name.endsWith(".jar") || !digest.toLowerCase(Locale.ROOT).startsWith("sha256:") || url.isEmpty()) {
++                continue;
++            }
++            final long size = asset.has("size") && asset.get("size").isJsonPrimitive() ? asset.get("size").getAsLong() : -1L;
++            return Optional.of(new SPaperRelease(tag.group(0), mc.get(), build, name, url, size,
++                digest.substring("sha256:".length()).toLowerCase(Locale.ROOT)));
++        }
++        return Optional.empty();
++    }
++
++    private static boolean bool(final JsonObject o, final String key) {
++        final @Nullable JsonElement e = o.get(key);
++        return e != null && e.isJsonPrimitive() && e.getAsBoolean();
++    }
++
++    private static String string(final JsonObject o, final String key) {
++        final @Nullable JsonElement e = o.get(key);
++        return e != null && e.isJsonPrimitive() ? e.getAsString() : "";
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/SPaperRelease.java b/src/main/java/com/swag617/spaper/ops/SPaperRelease.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b9a8ec8a07667469c3faa63a2dbb539c0992381
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/SPaperRelease.java
+@@ -0,0 +1,10 @@
++package com.swag617.spaper.ops;
++
++import com.swag617.spaper.compat.McVersion;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** One published SPaper build: its tag, Minecraft version, build number and server jar asset. */
++@DefaultQualifier(NonNull.class)
++public record SPaperRelease(String tag, McVersion minecraft, int build, String assetName, String assetUrl, long size, String sha256) {
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateChoice.java b/src/main/java/com/swag617/spaper/ops/UpdateChoice.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cd5c3b59b1fd1f607111f24c234831c5c61944a
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/UpdateChoice.java
+@@ -0,0 +1,27 @@
++package com.swag617.spaper.ops;
++
++import com.swag617.spaper.compat.McVersion;
++import java.util.Comparator;
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * What a release list means for this server: the newest build for the same Minecraft version
++ * (if newer than the running one) and the newest release for a newer Minecraft version.
++ */
++@DefaultQualifier(NonNull.class)
++public record UpdateChoice(@Nullable SPaperRelease update, @Nullable SPaperRelease newerLine) {
++    public static UpdateChoice pick(final List<SPaperRelease> releases, final McVersion running, final int runningBuild) {
++        final @Nullable SPaperRelease update = releases.stream()
++            .filter(r -> r.minecraft().compareTo(running) == 0 && r.build() > runningBuild)
++            .max(Comparator.comparingInt(SPaperRelease::build))
++            .orElse(null);
++        final @Nullable SPaperRelease newer = releases.stream()
++            .filter(r -> r.minecraft().compareTo(running) > 0)
++            .max(Comparator.comparing(SPaperRelease::minecraft).thenComparingInt(SPaperRelease::build))
++            .orElse(null);
++        return new UpdateChoice(update, newer);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5552daf2fdb6bc1bfabf1388e790ebc3a88d598d
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
+@@ -0,0 +1,43 @@
++package com.swag617.spaper.ops;
++
++import com.swag617.spaper.compat.McVersion;
++import com.swag617.spaper.compat.PluginTarget;
++import java.util.ArrayList;
++import java.util.List;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** The console wording for update checks. */
++@DefaultQualifier(NonNull.class)
++public final class UpdateMessages {
++    private UpdateMessages() {
++    }
++
++    public static List<String> firstCheck(final UpdateChoice choice, final McVersion running, final int build, final UpdateMode mode) {
++        final SPaperRelease update = choice.update();
++        if (update == null) {
++            return List.of("SPaper build " + build + " is the newest for Minecraft " + running + ".");
++        }
++        final List<String> out = new ArrayList<>(2);
++        out.add("SPaper build " + update.build() + " is out for Minecraft " + running + " (this server runs build " + build + "). " + update.assetUrl());
++        if (mode != UpdateMode.DOWNLOAD) {
++            out.add("Run /spaper update download to get it ready for the next restart.");
++        }
++        return out;
++    }
++
++    public static List<String> newerLine(final SPaperRelease release) {
++        return List.of("SPaper for Minecraft " + release.minecraft() + " is also out (" + release.tag()
++            + "). Moving to a new Minecraft version changes your worlds for good, so SPaper never does it for you.");
++    }
++
++    public static String targetSummary(final McVersion target, final List<PluginTarget> plugins) {
++        final long likely = plugins.stream().filter(PluginTarget::likelyBreaks).count();
++        final long look = plugins.stream().filter(PluginTarget::worthALook).count();
++        return "compatcheck --target " + target + ": " + likely + " likely to break, " + look + " worth a look. Details: /spaper compatcheck --target " + target;
++    }
++
++    public static String checkFailed(final String reason) {
++        return "Couldn't check for SPaper updates: " + reason + ". Trying again in 6 hours.";
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateMode.java b/src/main/java/com/swag617/spaper/ops/UpdateMode.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ece54f336ac71d5dd28b9a9cfd79871885ac1851
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/UpdateMode.java
+@@ -0,0 +1,25 @@
++package com.swag617.spaper.ops;
++
++import java.util.Locale;
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** {@code operations.auto-update.mode}. */
++@DefaultQualifier(NonNull.class)
++public enum UpdateMode {
++    OFF, NOTIFY, DOWNLOAD;
++
++    public static Optional<UpdateMode> parse(final String text) {
++        return switch (text.trim().toLowerCase(Locale.ROOT)) {
++            case "off" -> Optional.of(OFF);
++            case "notify" -> Optional.of(NOTIFY);
++            case "download" -> Optional.of(DOWNLOAD);
++            default -> Optional.empty();
++        };
++    }
++
++    public String label() {
++        return this.name().toLowerCase(Locale.ROOT);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdatePolicy.java b/src/main/java/com/swag617/spaper/ops/UpdatePolicy.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..85e22365fd258b693aae072a07754518b966125b
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/UpdatePolicy.java
+@@ -0,0 +1,29 @@
++package com.swag617.spaper.ops;
++
++import java.util.Optional;
++import java.util.OptionalInt;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Whether update checks may contact GitHub at all, and if not, why. */
++@DefaultQualifier(NonNull.class)
++public final class UpdatePolicy {
++    private UpdatePolicy() {
++    }
++
++    public static Optional<String> offReason(final UpdateMode mode, final OptionalInt build, final boolean paperCheckerEnabled, final boolean paperPropertySet) {
++        if (mode == UpdateMode.OFF) {
++            return Optional.of("operations.auto-update.mode is off in spaper.yml");
++        }
++        if (build.isEmpty()) {
++            return Optional.of("this is a development run with no build number");
++        }
++        if (!paperCheckerEnabled) {
++            return Optional.of("update-checker.enabled is false in config/paper-global.yml");
++        }
++        if (paperPropertySet) {
++            return Optional.of("the server was started with -Dpaper.disableStartupVersionCheck");
++        }
++        return Optional.empty();
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateStatus.java b/src/main/java/com/swag617/spaper/ops/UpdateStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..433a506e4d5d75645e05044caadbc7b2c1334c90
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/UpdateStatus.java
+@@ -0,0 +1,80 @@
++package com.swag617.spaper.ops;
++
++import com.swag617.spaper.compat.McVersion;
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import java.util.OptionalInt;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** What {@code /spaper update} and {@code /version} show: the running build, the mode and the last check. */
++@DefaultQualifier(NonNull.class)
++public record UpdateStatus(McVersion running, OptionalInt build, UpdateMode mode, Optional<String> offReason,
++                           @Nullable CheckResult last, List<String> stateLines, List<String> commands, ZoneId zone) {
++    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("MMM d HH:mm");
++
++    /** One finished check. {@code choice} is the last good answer; {@code error} is set when this check failed. */
++    public record CheckResult(long atMillis, @Nullable UpdateChoice choice, @Nullable String error) {
++    }
++
++    public List<String> render() {
++        final List<String> out = new ArrayList<>();
++        out.add("SPaper updates");
++        out.add(" Running: " + (this.build.isPresent() ? "build " + this.build.getAsInt() : "a development build") + " for Minecraft " + this.running);
++        out.add(" Mode: " + this.mode.label());
++        if (this.offReason.isPresent()) {
++            out.add(" Checks are off: " + this.offReason.get() + ".");
++        } else if (this.last == null) {
++            out.add(" Last check: not yet (the first one runs a minute after startup).");
++        } else {
++            out.add(" Last check: " + TIME.format(Instant.ofEpochMilli(this.last.atMillis()).atZone(this.zone))
++                + (this.last.error() == null ? "" : ", failed: " + this.last.error()));
++            final @Nullable UpdateChoice choice = this.last.choice();
++            if (choice != null) {
++                final @Nullable SPaperRelease update = choice.update();
++                out.add(update == null
++                    ? " Newest: this build."
++                    : " Newest: build " + update.build() + " (" + update.tag() + "). " + update.assetUrl());
++                final @Nullable SPaperRelease newer = choice.newerLine();
++                if (newer != null) {
++                    out.add(" Also out: SPaper for Minecraft " + newer.minecraft() + " (" + newer.tag() + "). Check your plugins first: /spaper compatcheck --target " + newer.minecraft());
++                }
++            }
++        }
++        for (final String line : this.stateLines) {
++            out.add(" " + line);
++        }
++        if (!this.commands.isEmpty()) {
++            out.add(" Commands: " + String.join(", ", this.commands));
++        }
++        return out;
++    }
++
++    /** The line {@code /version} shows instead of Paper's "N versions behind". */
++    public String versionLine() {
++        if (this.offReason.isPresent()) {
++            return "SPaper update checks are off: " + this.offReason.get() + ".";
++        }
++        final String running = this.build.isPresent() ? "build " + this.build.getAsInt() : "a development build";
++        if (this.last == null) {
++            return "SPaper " + running + " for Minecraft " + this.running + ". The update check hasn't run yet.";
++        }
++        final @Nullable UpdateChoice choice = this.last.choice();
++        if (choice == null) {
++            return "SPaper " + running + ". Couldn't check for updates: " + this.last.error() + ".";
++        }
++        final @Nullable SPaperRelease update = choice.update();
++        return update == null
++            ? "You are running the newest SPaper build (" + running + ") for Minecraft " + this.running + "."
++            : "SPaper build " + update.build() + " is out for Minecraft " + this.running + " (you run " + running + "). /spaper update for details.";
++    }
++
++    public boolean upToDate() {
++        return this.offReason.isEmpty() && this.last != null && this.last.choice() != null && this.last.choice().update() == null;
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/ReleaseClientTest.java b/src/test/java/com/swag617/spaper/ops/ReleaseClientTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca961c389b4798c898e1f04458eb0e263098735d
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/ReleaseClientTest.java
+@@ -0,0 +1,64 @@
++package com.swag617.spaper.ops;
++
++import com.sun.net.httpserver.HttpServer;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.nio.charset.StandardCharsets;
++import java.time.Duration;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicReference;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ReleaseClientTest {
++    private HttpServer server;
++
++    private URI serve(final int status, final String body, final AtomicReference<String> userAgent) throws IOException {
++        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        this.server.createContext("/releases", exchange -> {
++            userAgent.set(exchange.getRequestHeaders().getFirst("User-Agent"));
++            final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
++            exchange.sendResponseHeaders(status, bytes.length);
++            try (OutputStream out = exchange.getResponseBody()) {
++                out.write(bytes);
++            }
++        });
++        this.server.start();
++        return URI.create("http://127.0.0.1:" + this.server.getAddress().getPort() + "/releases");
++    }
++
++    @AfterEach
++    void stop() {
++        if (this.server != null) {
++            this.server.stop(0);
++        }
++    }
++
++    private static HttpClient client() {
++        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
++    }
++
++    @Test
++    void fetchesAndSendsUserAgent() throws IOException {
++        final AtomicReference<String> ua = new AtomicReference<>();
++        final URI uri = this.serve(200, ReleaseFixtures.list(ReleaseFixtures.valid("1.21.11", 4, "ab")), ua);
++        final List<SPaperRelease> releases = new ReleaseClient(uri, client(), "SPaper/1.21.11-3").fetch();
++        assertEquals(1, releases.size());
++        assertEquals(4, releases.get(0).build());
++        assertEquals("SPaper/1.21.11-3", ua.get());
++    }
++
++    @Test
++    void non200IsAnError() throws IOException {
++        final URI uri = this.serve(403, "{\"message\":\"API rate limit exceeded\"}", new AtomicReference<>());
++        final IOException e = assertThrows(IOException.class, () -> new ReleaseClient(uri, client(), "SPaper/x").fetch());
++        assertTrue(e.getMessage().contains("403"), e.getMessage());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/ReleaseFixtures.java b/src/test/java/com/swag617/spaper/ops/ReleaseFixtures.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed484a683cf44ad6fe5592c41b922606cd5fd7be
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/ReleaseFixtures.java
+@@ -0,0 +1,26 @@
++package com.swag617.spaper.ops;
++
++/** GitHub-shaped release JSON for tests. */
++final class ReleaseFixtures {
++    private ReleaseFixtures() {
++    }
++
++    static String release(final String tag, final boolean draft, final boolean prerelease, final String assetsJson) {
++        return "{\"tag_name\":\"" + tag + "\",\"draft\":" + draft + ",\"prerelease\":" + prerelease + ",\"assets\":[" + assetsJson + "]}";
++    }
++
++    static String asset(final String name, final long size, final String digest, final String url) {
++        return "{\"name\":\"" + name + "\",\"size\":" + size + (digest == null ? "" : ",\"digest\":\"" + digest + "\"")
++            + ",\"browser_download_url\":\"" + url + "\"}";
++    }
++
++    static String valid(final String mc, final int build, final String sha) {
++        final String name = "spaper-paperclip-" + mc + ".build." + build + "-stable.jar";
++        return release("v" + mc + "-build." + build, false, false,
++            asset(name, 100, "sha256:" + sha, "https://github.com/swag617/SPaper/releases/download/v" + mc + "-build." + build + "/" + name));
++    }
++
++    static String list(final String... releases) {
++        return "[" + String.join(",", releases) + "]";
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/ReleaseListTest.java b/src/test/java/com/swag617/spaper/ops/ReleaseListTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..43e24aea31bd4a3e656b34943bbedf87d859ea31
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/ReleaseListTest.java
+@@ -0,0 +1,48 @@
++package com.swag617.spaper.ops;
++
++import java.io.IOException;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static com.swag617.spaper.ops.ReleaseFixtures.asset;
++import static com.swag617.spaper.ops.ReleaseFixtures.list;
++import static com.swag617.spaper.ops.ReleaseFixtures.release;
++import static com.swag617.spaper.ops.ReleaseFixtures.valid;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++class ReleaseListTest {
++    @Test
++    void keepsOnlyValidReleases() throws IOException {
++        final String json = list(
++            valid("1.21.11", 3, "0ed15ace3e4ffc026f4badb92d0edb06ebee4d1f65107072bca297dbf41649df"),
++            release("v1.21.11-build.4", true, false, asset("spaper-paperclip-1.21.11.build.4-stable.jar", 1, "sha256:aa", "https://x/a.jar")),
++            release("v1.21.11-build.5", false, true, asset("spaper-paperclip-1.21.11.build.5-stable.jar", 1, "sha256:aa", "https://x/a.jar")),
++            release("nightly", false, false, asset("spaper-paperclip-1.21.11.build.6-stable.jar", 1, "sha256:aa", "https://x/a.jar")),
++            release("v1.21.11-build.7", false, false, asset("spaper-paperclip-1.21.11.build.7-stable.jar", 1, null, "https://x/a.jar")),
++            release("v1.21.11-build.8", false, false, asset("notes.txt", 1, "sha256:aa", "https://x/notes.txt"))
++        );
++        final List<SPaperRelease> releases = ReleaseList.parse(json);
++        assertEquals(1, releases.size());
++        final SPaperRelease r = releases.get(0);
++        assertEquals(3, r.build());
++        assertEquals("1.21.11", r.minecraft().toString());
++        assertEquals("v1.21.11-build.3", r.tag());
++        assertEquals("spaper-paperclip-1.21.11.build.3-stable.jar", r.assetName());
++        assertEquals(100L, r.size());
++        assertEquals("0ed15ace3e4ffc026f4badb92d0edb06ebee4d1f65107072bca297dbf41649df", r.sha256());
++    }
++
++    @Test
++    void assetMustMatchTheTagsBuild() throws IOException {
++        final String json = list(release("v1.21.11-build.3", false, false,
++            asset("spaper-paperclip-1.21.11.build.2-stable.jar", 1, "sha256:aa", "https://x/a.jar")));
++        assertEquals(List.of(), ReleaseList.parse(json));
++    }
++
++    @Test
++    void malformedJsonIsAnError() {
++        assertThrows(IOException.class, () -> ReleaseList.parse("{oops"));
++        assertThrows(IOException.class, () -> ReleaseList.parse("{\"message\":\"API rate limit exceeded\"}"));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateChoiceTest.java b/src/test/java/com/swag617/spaper/ops/UpdateChoiceTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0a98bdbd38451c91718e77919a9976f0d0bb137
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/UpdateChoiceTest.java
+@@ -0,0 +1,47 @@
++package com.swag617.spaper.ops;
++
++import com.swag617.spaper.compat.McVersion;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class UpdateChoiceTest {
++    private static McVersion v(final String s) {
++        return McVersion.parse(s).orElseThrow();
++    }
++
++    private static SPaperRelease r(final String mc, final int build) {
++        return new SPaperRelease("v" + mc + "-build." + build, v(mc), build, "spaper-paperclip-" + mc + ".build." + build + "-stable.jar",
++            "https://x/" + build + ".jar", 1L, "aa");
++    }
++
++    @Test
++    void newestSameLineBuild() {
++        final UpdateChoice c = UpdateChoice.pick(List.of(r("1.21.11", 2), r("1.21.11", 4), r("1.21.11", 5), r("26.2", 3)), v("1.21.11"), 3);
++        assertEquals(5, c.update().build());
++        assertEquals("26.2", c.newerLine().minecraft().toString());
++        assertEquals(3, c.newerLine().build());
++    }
++
++    @Test
++    void noUpdateWhenNewest() {
++        final UpdateChoice c = UpdateChoice.pick(List.of(r("1.21.11", 2), r("1.21.11", 5)), v("1.21.11"), 5);
++        assertNull(c.update());
++        assertNull(c.newerLine());
++    }
++
++    @Test
++    void olderMinecraftIgnored() {
++        final UpdateChoice c = UpdateChoice.pick(List.of(r("1.21.11", 9)), v("26.2"), 3);
++        assertNull(c.update());
++        assertNull(c.newerLine());
++    }
++
++    @Test
++    void newestNewerLineWins() {
++        final UpdateChoice c = UpdateChoice.pick(List.of(r("26.1.2", 7), r("26.2", 2), r("26.2", 3)), v("1.21.11"), 3);
++        assertEquals("v26.2-build.3", c.newerLine().tag());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3276d5c74488abc7fd8c95109fc379b3c82ace45
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
+@@ -0,0 +1,65 @@
++package com.swag617.spaper.ops;
++
++import com.swag617.spaper.compat.CompatKnownIssues;
++import com.swag617.spaper.compat.McVersion;
++import com.swag617.spaper.compat.PluginTarget;
++import com.swag617.spaper.compat.TargetFinding;
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class UpdateMessagesTest {
++    private static McVersion v(final String s) {
++        return McVersion.parse(s).orElseThrow();
++    }
++
++    private static SPaperRelease r(final String mc, final int build) {
++        return new SPaperRelease("v" + mc + "-build." + build, v(mc), build, "a.jar", "https://x/" + mc + "/" + build, 1L, "aa");
++    }
++
++    @Test
++    void newest() {
++        assertEquals(List.of("SPaper build 3 is the newest for Minecraft 1.21.11."),
++            UpdateMessages.firstCheck(new UpdateChoice(null, null), v("1.21.11"), 3, UpdateMode.NOTIFY));
++    }
++
++    @Test
++    void updateNotify() {
++        final List<String> lines = UpdateMessages.firstCheck(new UpdateChoice(r("1.21.11", 4), null), v("1.21.11"), 3, UpdateMode.NOTIFY);
++        assertEquals("SPaper build 4 is out for Minecraft 1.21.11 (this server runs build 3). https://x/1.21.11/4", lines.get(0));
++        assertEquals("Run /spaper update download to get it ready for the next restart.", lines.get(1));
++        assertEquals(2, lines.size());
++    }
++
++    @Test
++    void updateInDownloadModeHasNoHint() {
++        assertEquals(1, UpdateMessages.firstCheck(new UpdateChoice(r("1.21.11", 4), null), v("1.21.11"), 3, UpdateMode.DOWNLOAD).size());
++    }
++
++    @Test
++    void newerLine() {
++        assertEquals(List.of("SPaper for Minecraft 26.2 is also out (v26.2-build.3). Moving to a new Minecraft version changes your worlds for good, so SPaper never does it for you."),
++            UpdateMessages.newerLine(r("26.2", 3)));
++    }
++
++    @Test
++    void targetSummary() {
++        final List<PluginTarget> plugins = new ArrayList<>();
++        for (int i = 0; i < 3; i++) {
++            plugins.add(new PluginTarget("L" + i, "1", List.of(CompatKnownIssues.ALL.get(0)), List.of(), null));
++        }
++        for (int i = 0; i < 6; i++) {
++            plugins.add(new PluginTarget("W" + i, "1", List.of(), List.of(new TargetFinding(TargetFinding.Kind.VERSION_LIST, "a.B", "m")), null));
++        }
++        plugins.add(new PluginTarget("Clean", "1", List.of(), List.of(), null));
++        assertEquals("compatcheck --target 26.2: 3 likely to break, 6 worth a look. Details: /spaper compatcheck --target 26.2",
++            UpdateMessages.targetSummary(v("26.2"), plugins));
++    }
++
++    @Test
++    void checkFailed() {
++        assertEquals("Couldn't check for SPaper updates: timed out. Trying again in 6 hours.", UpdateMessages.checkFailed("timed out"));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdatePolicyTest.java b/src/test/java/com/swag617/spaper/ops/UpdatePolicyTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0604153950db0f621a063b35b165b7db4561c373
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/UpdatePolicyTest.java
+@@ -0,0 +1,27 @@
++package com.swag617.spaper.ops;
++
++import java.util.Optional;
++import java.util.OptionalInt;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class UpdatePolicyTest {
++    @Test
++    void offReasons() {
++        assertEquals("operations.auto-update.mode is off in spaper.yml",
++            UpdatePolicy.offReason(UpdateMode.OFF, OptionalInt.of(3), true, false).orElseThrow());
++        assertTrue(UpdatePolicy.offReason(UpdateMode.NOTIFY, OptionalInt.empty(), true, false).orElseThrow().contains("development run"));
++        assertTrue(UpdatePolicy.offReason(UpdateMode.NOTIFY, OptionalInt.of(3), false, false).orElseThrow().contains("update-checker.enabled"));
++        assertTrue(UpdatePolicy.offReason(UpdateMode.DOWNLOAD, OptionalInt.of(3), true, true).orElseThrow().contains("paper.disableStartupVersionCheck"));
++        assertEquals(Optional.empty(), UpdatePolicy.offReason(UpdateMode.NOTIFY, OptionalInt.of(3), true, false));
++    }
++
++    @Test
++    void modeParsing() {
++        assertEquals(Optional.of(UpdateMode.DOWNLOAD), UpdateMode.parse(" Download "));
++        assertEquals(Optional.of(UpdateMode.OFF), UpdateMode.parse("off"));
++        assertEquals(Optional.empty(), UpdateMode.parse("sometimes"));
++    }
++}

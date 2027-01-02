@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:06:18 -0500
+Subject: [PATCH] Operations: auto-update config and startup hook
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index c9a97feefc838de63419a5032cacefe4b5b12b60..15c4ca9004614a727a17f9c88eb26d195f4514ad 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -247,6 +247,34 @@ public final class SPaperConfig {
+         compatibilityVersionShims = section.getValues(false);
+     }
+ 
++    // Operations: SPaper update checks (off | notify | download). SPaper never restarts the server.
++    public static String operationsAutoUpdateMode = "notify";
++
++    private static void operationsAutoUpdate() {
++        final String path = "operations.auto-update.mode";
++        final boolean fresh = !config.contains(path);
++        final String value = getString(path, "notify");
++        if (fresh) {
++            config.setComments(path, java.util.List.of(
++                "off: no update checks. notify: check GitHub and tell you. download: also download,",
++                "check and stage new builds for the next restart (SPaper never restarts the server)."));
++        }
++        final String mode = value.trim().toLowerCase(java.util.Locale.ROOT);
++        if (!mode.equals("off") && !mode.equals("notify") && !mode.equals("download")) {
++            MinecraftServer.LOGGER.warn("[SPaper] operations.auto-update.mode must be off, notify or download; using notify");
++            operationsAutoUpdateMode = "notify";
++            return;
++        }
++        operationsAutoUpdateMode = mode;
++    }
++
++    private static String getString(String key, String defaultValue) {
++        if (!config.contains(key)) {
++            config.set(key, defaultValue);
++        }
++        return config.getString(key, defaultValue);
++    }
++
+     private static boolean getBoolean(String key, boolean defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 331018d3091ee0849bc85e9974f0b861969bf0cf..fe723c2b64023afc78cd0454ab21947c8d50318f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1275,6 +1275,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             com.swag617.spaper.SPaperDiagnostics.onStartupComplete(); // SPaper - boot report card
+             com.swag617.spaper.SPaperData.onStartupComplete(); // SPaper - data
+             com.swag617.spaper.SPaperCompat.onStartupComplete(); // SPaper - compatibility: stale jar check
++            com.swag617.spaper.SPaperOps.onStartupComplete(); // SPaper - operations: update check
+             org.spigotmc.WatchdogThread.tick();
+             // Paper end
+             org.spigotmc.WatchdogThread.hasStarted = true; // Paper
