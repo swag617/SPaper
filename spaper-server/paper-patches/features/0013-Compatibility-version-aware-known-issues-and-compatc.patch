@@ -15,7 +15,7 @@ the target in a plugin that reads the server version, and a 1.x-only
 version regex).
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
-index 67e87f821853c22a04ee99e029675a39289d3772..61715ac58910322d07248e75df2fe65f1fe145de 100644
+index 67e87f821853c22a04ee99e029675a39289d3772..8bdbeae7a4aee6b5636eb5046819d07f11ec24cf 100644
 --- a/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
 +++ b/src/main/java/com/swag617/spaper/SPaperDiagnostics.java
 @@ -1,6 +1,7 @@
@@ -26,16 +26,17 @@ index 67e87f821853c22a04ee99e029675a39289d3772..61715ac58910322d07248e75df2fe65f
  import com.swag617.spaper.compat.CompatKnownIssues;
  import com.swag617.spaper.diagnostics.Diagnostics;
  import com.swag617.spaper.diagnostics.DiagnosticsHost;
-@@ -87,7 +88,8 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
+@@ -87,8 +88,8 @@ public final class SPaperDiagnostics implements DiagnosticsHost {
  
      @Override
      public Optional<String> knownIssue(final String pluginName) {
 -        final List<CompatKnownIssue> matches = CompatKnownIssues.matching(pluginName);
+-        return matches.isEmpty() ? Optional.empty() : Optional.of(matches.get(0).summary());
 +        final Optional<McVersion> running = McVersion.parse(Bukkit.getMinecraftVersion());
-+        final List<CompatKnownIssue> matches = running.isEmpty() ? List.of() : CompatKnownIssues.matching(pluginName, running.get());
-         return matches.isEmpty() ? Optional.empty() : Optional.of(matches.get(0).summary());
++        return running.isEmpty() ? Optional.empty() : CompatKnownIssues.mostSpecific(pluginName, running.get()).map(CompatKnownIssue::summary);
      }
  
+     @Override
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 index 9346250af5e13f6a20171312b6a35fa96b240f6c..272e64eff03bdcb8f200c0ef14126d7e7187fd4f 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
@@ -227,7 +228,7 @@ index c82638b781fe28f515053dfacab8b04436747399..767b66f43a8427339dd8a9d2eeade573
 +    }
  }
 diff --git a/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java b/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
-index 6467f1a65c60c13273a77730a18752dbde928488..964eae91ef9e773c1d701a46a4aec0656c893ce0 100644
+index 6467f1a65c60c13273a77730a18752dbde928488..3069c2447da125496401e04c50641efa7346ae52 100644
 --- a/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
 +++ b/src/main/java/com/swag617/spaper/compat/CompatKnownIssues.java
 @@ -7,12 +7,13 @@ import org.checkerframework.framework.qual.DefaultQualifier;
@@ -303,11 +304,11 @@ index 6467f1a65c60c13273a77730a18752dbde928488..964eae91ef9e773c1d701a46a4aec065
 +            "Update AdvancedChests to a release with a newer XSeries.",
 +            McVersionRange.from("26.1"),
 +            "45.2",
-+            null
++            "1.21.11"
          ),
          new CompatKnownIssue(
              "inventoryrollbackplus-mcversion-table",
-@@ -56,18 +74,36 @@ public final class CompatKnownIssues {
+@@ -56,18 +74,50 @@ public final class CompatKnownIssues {
              "Hardcoded version table doesn't include 26.2",
              "InventoryRollbackPlus (confirmed on 1.8.3) maps the server version through a fixed MCVersion enum "
                  + "that ends at v26_1_2. On 26.2 the lookup returns null and onEnable NPEs on "
@@ -317,7 +318,7 @@ index 6467f1a65c60c13273a77730a18752dbde928488..964eae91ef9e773c1d701a46a4aec065
 +            "Update InventoryRollbackPlus to a release that adds 26.2.",
 +            McVersionRange.from("26.2"),
 +            "1.8.3",
-+            null
++            "26.1.2"
          )
      );
  
@@ -335,6 +336,20 @@ index 6467f1a65c60c13273a77730a18752dbde928488..964eae91ef9e773c1d701a46a4aec065
 +            }
 +        }
 +        return matches;
++    }
++
++    /**
++     * The issue to blame a failure on: the first one specific to this version (it names the likely
++     * cause on this version), else the first general one.
++     */
++    public static java.util.Optional<CompatKnownIssue> mostSpecific(final String pluginName, final McVersion version) {
++        final List<CompatKnownIssue> matches = matching(pluginName, version);
++        for (final CompatKnownIssue issue : matches) {
++            if (!issue.affects().equals(McVersionRange.all())) {
++                return java.util.Optional.of(issue);
++            }
++        }
++        return matches.isEmpty() ? java.util.Optional.empty() : java.util.Optional.of(matches.get(0));
 +    }
 +
 +    /**
@@ -948,10 +963,10 @@ index 0000000000000000000000000000000000000000..609713a052cd877ba4f710aa45717dd0
 +}
 diff --git a/src/test/java/com/swag617/spaper/compat/CompatKnownIssuesTest.java b/src/test/java/com/swag617/spaper/compat/CompatKnownIssuesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..759064a22d457b56d5d7bf8b8964a943be8336bc
+index 0000000000000000000000000000000000000000..29d15ff07995033d7d229bfae61afb350d5d6d80
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/compat/CompatKnownIssuesTest.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,86 @@
 +package com.swag617.spaper.compat;
 +
 +import java.util.List;
@@ -995,6 +1010,26 @@ index 0000000000000000000000000000000000000000..759064a22d457b56d5d7bf8b8964a943
 +        assertEquals(List.of("itemsadder-fastnbt-26-2"),
 +            CompatKnownIssues.matchingTarget("ItemsAdder", v("26.2")).stream().map(CompatKnownIssue::id).toList());
 +        assertTrue(CompatKnownIssues.matchingTarget("ItemsAdder", v("1.21.11")).isEmpty());
++    }
++
++    @Test
++    void blamePrefersTheVersionSpecificIssue() {
++        assertEquals("itemsadder-fastnbt-26-2", CompatKnownIssues.mostSpecific("ItemsAdder", v("26.2")).orElseThrow().id());
++        assertEquals("itemsadder-fastnbt-version-sniff", CompatKnownIssues.mostSpecific("ItemsAdder", v("1.21.11")).orElseThrow().id());
++        assertTrue(CompatKnownIssues.mostSpecific("Clean", v("26.2")).isEmpty());
++    }
++
++    @Test
++    void shimHintsOnlyWhereVerified() {
++        // Verified on Emberfall 26.2: both enable with these shims; ItemsAdder would misread item data.
++        final java.util.Map<String, String> hints = new java.util.HashMap<>();
++        for (final CompatKnownIssue issue : CompatKnownIssues.ALL) {
++            hints.put(issue.id(), issue.shim());
++        }
++        assertEquals("1.21.11", hints.get("advancedchests-xseries-version-regex"));
++        assertEquals("26.1.2", hints.get("inventoryrollbackplus-mcversion-table"));
++        assertEquals(null, hints.get("itemsadder-fastnbt-26-2"));
++        assertEquals(null, hints.get("itemsadder-fastnbt-version-sniff"));
 +    }
 +
 +    @Test
