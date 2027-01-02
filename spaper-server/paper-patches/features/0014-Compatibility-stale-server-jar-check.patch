@@ -13,10 +13,10 @@ block; compatcheck shows a one-line result. compatibility.stale-jar-check
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperCompat.java b/src/main/java/com/swag617/spaper/SPaperCompat.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d9b3ca870a1821bab24471c1a876549913c6396
+index 0000000000000000000000000000000000000000..2f6fb58a622cec3f09d78d70232829516a4db620
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/SPaperCompat.java
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,94 @@
 +package com.swag617.spaper;
 +
 +import com.swag617.spaper.compat.StaleJarCheck;
@@ -62,7 +62,7 @@ index 0000000000000000000000000000000000000000..1d9b3ca870a1821bab24471c1a876549
 +                        LogManager.getLogger("SPaper").warn(String.join("\n", result.warnings()));
 +                    }
 +                } catch (final RuntimeException | LinkageError e) {
-+                    LogManager.getLogger("SPaper").warn("[SPaper] Server jar check failed", e);
++                    LogManager.getLogger("SPaper").warn("Server jar check failed", e);
 +                } finally {
 +                    staleJarRunning = false;
 +                }
@@ -71,7 +71,7 @@ index 0000000000000000000000000000000000000000..1d9b3ca870a1821bab24471c1a876549
 +            thread.start();
 +        } catch (final RuntimeException | LinkageError e) {
 +            staleJarRunning = false;
-+            LogManager.getLogger("SPaper").warn("[SPaper] Server jar check failed to start", e);
++            LogManager.getLogger("SPaper").warn("Server jar check failed to start", e);
 +        }
 +    }
 +
@@ -97,7 +97,8 @@ index 0000000000000000000000000000000000000000..1d9b3ca870a1821bab24471c1a876549
 +            build.buildNumber(),
 +            commit,
 +            Bukkit.getMinecraftVersion(),
-+            serverDir
++            serverDir,
++            CraftServer.class.getClassLoader() == ClassLoader.getSystemClassLoader()
 +        );
 +    }
 +
@@ -111,7 +112,7 @@ index 0000000000000000000000000000000000000000..1d9b3ca870a1821bab24471c1a876549
 +    }
 +}
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index f9f86042b959984a566b6f3c93ed6ff6bf4a8100..bfea9e92d6fc4d5ec83bec19d56208f30a99b864 100644
+index 272e64eff03bdcb8f200c0ef14126d7e7187fd4f..094585c444782aa4c4ff6b59dabac2b73a3a8565 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 @@ -478,6 +478,7 @@ public final class SPaperCommand extends Command {
@@ -141,10 +142,10 @@ index f9f86042b959984a566b6f3c93ed6ff6bf4a8100..bfea9e92d6fc4d5ec83bec19d56208f3
          int heuristicCount = 0;
 diff --git a/src/main/java/com/swag617/spaper/compat/StaleJarCheck.java b/src/main/java/com/swag617/spaper/compat/StaleJarCheck.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e71fb7dcd8aa1fdca254d482f60e725df0b041eb
+index 0000000000000000000000000000000000000000..7050eedb6d45dc4152dc10cd0ee45752617d0f75
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/compat/StaleJarCheck.java
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,217 @@
 +package com.swag617.spaper.compat;
 +
 +import java.io.BufferedReader;
@@ -193,14 +194,15 @@ index 0000000000000000000000000000000000000000..e71fb7dcd8aa1fdca254d482f60e725d
 +            return new StaleJarResult(false, true, "Server jar: not checked (development run).", List.of());
 +        }
 +        final Path launch = facts.launchJar();
-+        if (launch == null) {
++        final boolean cachedOnClassPath = facts.runningJarOnClassPath() && inVersionsFolder(facts.serverDir(), running);
++        if (launch == null && !cachedOnClassPath) {
 +            return new StaleJarResult(false, true, "Server jar: not checked (couldn't tell which jar was launched).", List.of());
 +        }
 +        final String mc = facts.mcVersion();
 +        final String runningDesc = describeBuild(facts);
 +        final List<String> problems = new ArrayList<>();
 +        try {
-+            if (same(launch, running)) {
++            if (cachedOnClassPath || same(launch, running)) {
 +                if (inVersionsFolder(facts.serverDir(), running)) {
 +                    problems.add("The server was started from its cached copy (" + relative(facts.serverDir(), running)
 +                        + ") instead of the SPaper jar. Replacing the SPaper jar will never change what runs. "
@@ -240,11 +242,11 @@ index 0000000000000000000000000000000000000000..e71fb7dcd8aa1fdca254d482f60e725d
 +            return new StaleJarResult(true, true, "Server jar: OK, " + runningDesc + " is running, the jar you launched.", List.of());
 +        }
 +        final List<String> warnings = new ArrayList<>();
-+        warnings.add("[SPaper] Server jar: the build running may not be the one you deployed.");
++        warnings.add("Server jar: the build running may not be the one you deployed.");
 +        for (final String problem : problems) {
-+            warnings.add("[SPaper]  - " + problem);
++            warnings.add(" - " + problem);
 +        }
-+        return new StaleJarResult(true, false, "Server jar: WARNING, " + problems.get(0), warnings);
++        return new StaleJarResult(true, false, "Server jar: WARNING. " + problems.get(0), warnings);
 +    }
 +
 +    /** The hash {@code META-INF/versions.list} gives for this Minecraft version, or null if the jar has no such list. */
@@ -363,10 +365,10 @@ index 0000000000000000000000000000000000000000..e71fb7dcd8aa1fdca254d482f60e725d
 +}
 diff --git a/src/main/java/com/swag617/spaper/compat/StaleJarFacts.java b/src/main/java/com/swag617/spaper/compat/StaleJarFacts.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a5bc36b65ede02fa280eb680e926a4b4623c9a64
+index 0000000000000000000000000000000000000000..cc88a0282e37f22ec4e5466f9f187467e340dfa7
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/compat/StaleJarFacts.java
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,31 @@
 +package com.swag617.spaper.compat;
 +
 +import java.nio.file.Path;
@@ -384,6 +386,8 @@ index 0000000000000000000000000000000000000000..a5bc36b65ede02fa280eb680e926a4b4
 + * @param runningCommit the running git commit, short form, or null
 + * @param mcVersion     the running Minecraft version id
 + * @param serverDir     the server's working directory
++ * @param runningJarOnClassPath true when the server classes came from the JVM's own class path
++ *                      ({@code java -cp ...}) rather than from a launcher such as Paperclip
 + */
 +@DefaultQualifier(NonNull.class)
 +public record StaleJarFacts(
@@ -392,7 +396,8 @@ index 0000000000000000000000000000000000000000..a5bc36b65ede02fa280eb680e926a4b4
 +    OptionalInt runningBuild,
 +    @Nullable String runningCommit,
 +    String mcVersion,
-+    Path serverDir
++    Path serverDir,
++    boolean runningJarOnClassPath
 +) {
 +}
 diff --git a/src/main/java/com/swag617/spaper/compat/StaleJarResult.java b/src/main/java/com/swag617/spaper/compat/StaleJarResult.java
@@ -419,10 +424,10 @@ index 0000000000000000000000000000000000000000..67d1567d59b4534f097776b6981fb5a3
 +}
 diff --git a/src/test/java/com/swag617/spaper/compat/StaleJarCheckTest.java b/src/test/java/com/swag617/spaper/compat/StaleJarCheckTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c803aab56f5809971d68daa4ec7800c81ae732cc
+index 0000000000000000000000000000000000000000..ae320592d8629b503a2d610f44288ef0535d4bc7
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/compat/StaleJarCheckTest.java
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,154 @@
 +package com.swag617.spaper.compat;
 +
 +import java.io.OutputStream;
@@ -470,7 +475,7 @@ index 0000000000000000000000000000000000000000..c803aab56f5809971d68daa4ec7800c8
 +    }
 +
 +    private StaleJarFacts facts(final Path launch, final OptionalInt build) {
-+        return new StaleJarFacts(launch, this.running, build, "9d468e5", MC, this.server);
++        return new StaleJarFacts(launch, this.running, build, "9d468e5", MC, this.server, false);
 +    }
 +
 +    @Test
@@ -514,6 +519,16 @@ index 0000000000000000000000000000000000000000..c803aab56f5809971d68daa4ec7800c8
 +    }
 +
 +    @Test
++    void cachedJarOnClassPath() {
++        // java -cp versions/1.21.11/spaper-1.21.11.jar;libraries/... org.bukkit.craftbukkit.Main: no launch jar to name.
++        final StaleJarResult result = StaleJarCheck.check(
++            new StaleJarFacts(null, this.running, OptionalInt.of(2), "9d468e5", MC, this.server, true));
++        assertTrue(result.checked());
++        assertFalse(result.ok());
++        assertTrue(String.join("\n", result.warnings()).contains("cached copy"), result.warnings().toString());
++    }
++
++    @Test
 +    void newerBuildInFolderWarns() throws Exception {
 +        final Path launch = this.paperclip("spaper-paperclip-1.21.11.build.2-stable-mojmap.jar", StaleJarCheck.sha256(this.running));
 +        this.paperclip("spaper-paperclip-1.21.11.build.3-stable-mojmap.jar", "00ff");
@@ -536,7 +551,7 @@ index 0000000000000000000000000000000000000000..c803aab56f5809971d68daa4ec7800c8
 +
 +    @Test
 +    void devRunAndNoLaunchJarAreSilent() throws Exception {
-+        final StaleJarResult dev = StaleJarCheck.check(new StaleJarFacts(null, this.server, OptionalInt.of(2), null, MC, this.server));
++        final StaleJarResult dev = StaleJarCheck.check(new StaleJarFacts(null, this.server, OptionalInt.of(2), null, MC, this.server, false));
 +        assertFalse(dev.checked());
 +        assertTrue(dev.warnings().isEmpty());
 +        assertEquals("Server jar: not checked (development run).", dev.statusLine());

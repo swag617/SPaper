@@ -37,7 +37,7 @@ index 67e87f821853c22a04ee99e029675a39289d3772..61715ac58910322d07248e75df2fe65f
      }
  
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
-index 9346250af5e13f6a20171312b6a35fa96b240f6c..f9f86042b959984a566b6f3c93ed6ff6bf4a8100 100644
+index 9346250af5e13f6a20171312b6a35fa96b240f6c..272e64eff03bdcb8f200c0ef14126d7e7187fd4f 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 +++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 @@ -5,6 +5,11 @@ import com.swag617.spaper.compat.CompatFinding;
@@ -122,7 +122,7 @@ index 9346250af5e13f6a20171312b6a35fa96b240f6c..f9f86042b959984a566b6f3c93ed6ff6
 +     */
 +    private boolean executeCompatCheckTarget(final CommandSender sender, final McVersion running, final McVersion target) {
 +        final Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
-+        sender.sendMessage(text("Checking " + plugins.length + " plugin(s) against Minecraft " + target + "...", GRAY));
++        sender.sendMessage(text("Scanning " + plugins.length + " plugin jar(s) for Minecraft " + target + "...", GRAY));
 +        final List<String> names = new ArrayList<>(plugins.length);
 +        final List<String> versions = new ArrayList<>(plugins.length);
 +        final List<java.io.File> jars = new ArrayList<>(plugins.length);
@@ -728,7 +728,7 @@ index 0000000000000000000000000000000000000000..8857e3c2e698b49b91036f278be4a7c3
 +}
 diff --git a/src/main/java/com/swag617/spaper/compat/TargetScanner.java b/src/main/java/com/swag617/spaper/compat/TargetScanner.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..808a693cb886e8e6bed0dc27a767d8f77c79eeb8
+index 0000000000000000000000000000000000000000..609713a052cd877ba4f710aa45717dd01108f534
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/compat/TargetScanner.java
 @@ -0,0 +1,206 @@
@@ -771,12 +771,12 @@ index 0000000000000000000000000000000000000000..808a693cb886e8e6bed0dc27a767d8f7
 + */
 +@DefaultQualifier(NonNull.class)
 +public final class TargetScanner {
-+    /** 1.7 to 1.29 (optionally with a patch number), or a year-style 26.x and later. */
++    /** Java Edition 1.7 to 1.21 (optionally with a patch number), or a year-style 26.x and later; 1.22+ are Bedrock. */
 +    private static final Pattern DOTTED = Pattern.compile(
-+        "^(1\\.(?:[7-9]|1\\d|2\\d)(?:\\.\\d{1,2})?|(?:2[6-9]|[3-9]\\d)\\.\\d{1,2}(?:\\.\\d{1,2})?)$");
++        "^(1\\.(?:[7-9]|1\\d|2[01])(?:\\.\\d{1,2})?|(?:2[6-9]|[3-9]\\d)\\.\\d{1,2}(?:\\.\\d{1,2})?)$");
 +    /** Underscore forms such as {@code 1_21_4}, {@code v26_1_2} or {@code V1_21_11}; NMS {@code _R3} forms never match. */
 +    private static final Pattern UNDERSCORED = Pattern.compile(
-+        "^[vV]?(1_(?:[7-9]|1\\d|2\\d)(?:_\\d{1,2})?|(?:2[6-9]|[3-9]\\d)_\\d{1,2}(?:_\\d{1,2})?)$");
++        "^[vV]?(1_(?:[7-9]|1\\d|2[01])(?:_\\d{1,2})?|(?:2[6-9]|[3-9]\\d)_\\d{1,2}(?:_\\d{1,2})?)$");
 +    private static final Pattern API_VERSION = Pattern.compile("(?m)^api-version:\\s*['\"]?([0-9][0-9.]*)['\"]?\\s*$");
 +    private static final int MIN_LIST_SIZE = 3;
 +
@@ -1185,10 +1185,10 @@ index 0000000000000000000000000000000000000000..66ae2fbcafc7397a4e939a29347b272f
 +}
 diff --git a/src/test/java/com/swag617/spaper/compat/TargetScannerTest.java b/src/test/java/com/swag617/spaper/compat/TargetScannerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b430dc91782cc9941979c06d785894820219600a
+index 0000000000000000000000000000000000000000..1775d1f2a6a551429ac1b10bf2144d912397ce93
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/compat/TargetScannerTest.java
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,115 @@
 +package com.swag617.spaper.compat;
 +
 +import java.nio.file.Path;
@@ -1260,6 +1260,12 @@ index 0000000000000000000000000000000000000000..b430dc91782cc9941979c06d78589482
 +    @Test
 +    void nmsRevisionNamesAreIgnored() throws Exception {
 +        assertTrue(findings(reader().literalClass("t/Table", "v1_21_R1", "v1_21_R2", "v1_21_R3"), "26.2").isEmpty());
++    }
++
++    @Test
++    void bedrockStyleVersionsAreIgnored() throws Exception {
++        // Java editions went from 1.21.11 to 26.1; 1.22 and later are Bedrock or speculative.
++        assertTrue(findings(reader().literalClass("t/Codecs", "1.26.0", "1.26.10", "1.26.43"), "26.2").isEmpty());
 +    }
 +
 +    @Test
