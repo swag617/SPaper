@@ -325,12 +325,16 @@ both without a restart. It never restarts the server itself.
 - **Staging.** The new jar takes the filename you launched, so your start script doesn't change,
   and the current jar is kept in `spaper-data/updates/previous/`. On Linux and macOS the jar is
   replaced straight away (the running server keeps the copy it opened). On Windows the running
-  jar is locked, so a small hidden helper replaces it as soon as the server exits and writes the
-  result to `spaper-data/updates/apply-result.txt`.
-- **After the restart.** SPaper compares the new boot report with the one from before the update. If a plugin that came up before now fails to enable, it names the plugin, stages the
-  previous build for the next restart, and holds the new one. With
-  `roll-back-on-new-failures: false` it tells you and keeps the new build. The comparison needs
-  the boot report (`diagnostics.boot-report.enabled`).
+  jar is locked, so SPaper puts the new jar next to it, and a small hidden helper swaps it in as
+  soon as the server exits and writes the result to `spaper-data/updates/apply-result.txt`. A
+  restart script that starts java again with no pause (a loop, or Spigot's `/restart`) can beat
+  the helper; SPaper then says so at the next startup and tries again at the next stop. A pause of
+  a few seconds before relaunching avoids it.
+- **After the restart.** SPaper compares the new boot report with the one from before the update.
+  If a plugin that came up before now fails to load or enable, it names the plugin, stages the
+  previous build for the next restart, and holds the new one. With `roll-back-on-new-failures:
+  false` it tells you and keeps the new build. The comparison needs the boot report
+  (`diagnostics.boot-report.enabled`).
 
 Commands (op by default):
 
@@ -370,6 +374,8 @@ Known limits:
   Windows.
 - Only paperclip jars from SPaper's GitHub releases are managed. A development build (no build
   number) is left alone.
+- The check after a restart runs once the server has started. If a new build doesn't start at
+  all, copy the jar in `spaper-data/updates/previous/` back over your server jar.
 - A paused task's plugin may be waiting on work the task does. Resume it, or restart, when you're
   done investigating.
 

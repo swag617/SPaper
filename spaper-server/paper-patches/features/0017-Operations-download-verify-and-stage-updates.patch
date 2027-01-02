@@ -5,7 +5,7 @@ Subject: [PATCH] Operations: download, verify and stage updates
 
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263d1f6842e 100644
+index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..82bafc4158c6ebec6727316f702e21143c24064b 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -2,16 +2,27 @@ package com.swag617.spaper;
@@ -107,7 +107,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
      }
  
      public static List<String> statusLines() {
-@@ -119,33 +153,317 @@ public final class SPaperOps {
+@@ -119,33 +153,325 @@ public final class SPaperOps {
  
      private static UpdateStatus status() {
          return new UpdateStatus(running().orElse(McVersion.parse("1.0").orElseThrow()), build(), mode(), offReason(), last,
@@ -200,7 +200,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
 +    private static void putBack(final UpdateState state, final @Nullable Path runningJar) throws IOException {
 +        final @Nullable Path launch = state.launchJar();
 +        if (state.method() == JarInstall.Method.AT_SHUTDOWN) {
-+            pendingSource = null;
++            disarmShutdownInstall();
 +            return;
 +        }
 +        if (state.method() == JarInstall.Method.NOW && launch != null && runningJar != null && Files.isRegularFile(runningJar)) {
@@ -235,15 +235,16 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
 +        }
 +        lastHold = status;
 +        Replies.tell(reply, line, logged);
-+    }
-+
+     }
+ 
+-    private static void check(final boolean manual, final Consumer<String> reply) {
 +    /** Download, verify, trial-patch, gate and stage {@code update} for the next restart. Update thread only. */
 +    private static void stage(final SPaperRelease update, final boolean explicit, final Consumer<String> reply) {
-+        final Optional<McVersion> running = running();
-+        final OptionalInt build = build();
-+        if (running.isEmpty() || build.isEmpty()) {
-+            return;
-+        }
+         final Optional<McVersion> running = running();
+         final OptionalInt build = build();
+         if (running.isEmpty() || build.isEmpty()) {
+             return;
+         }
 +        final Path updates = updatesDir();
 +        final UpdateState state = UpdateState.load(stateFile());
 +        if (state.stagedBuild() == update.build()) {
@@ -256,7 +257,12 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
 +            return;
 +        }
 +        final String mc = running.get().toString();
-+        try {
+         try {
+-            final HttpClient client = HttpClient.newBuilder()
+-                .connectTimeout(Duration.ofSeconds(10))
+-                .followRedirects(HttpClient.Redirect.NORMAL)
+-                .build();
+-            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), client,
 +            say(reply, "Downloading SPaper build " + update.build() + "...");
 +            final Path jar;
 +            try {
@@ -335,15 +341,22 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
 +    /** Windows: a shutdown hook starts the helper that installs {@code source} once this process has exited. */
 +    private static synchronized void armShutdownInstall(final Path source, final Path target) throws IOException {
 +        Files.deleteIfExists(updatesDir().resolve("apply-result.txt"));
-+        pendingSource = source;
++        pendingSource = JarInstall.prepare(source, target);
 +        pendingTarget = target;
 +        if (!hookRegistered) {
 +            hookRegistered = true;
 +            Runtime.getRuntime().addShutdownHook(new Thread(SPaperOps::startInstallHelper, "SPaper Update Install"));
 +        }
-     }
- 
--    private static void check(final boolean manual, final Consumer<String> reply) {
++    }
++
++    private static synchronized void disarmShutdownInstall() throws IOException {
++        final @Nullable Path target = pendingTarget;
++        pendingSource = null;
++        if (target != null) {
++            Files.deleteIfExists(JarInstall.preparedCopy(target));
++        }
++    }
++
 +    private static void startInstallHelper() {
 +        final @Nullable Path source = pendingSource;
 +        final @Nullable Path target = pendingTarget;
@@ -402,17 +415,12 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
 +
 +    /** {@code forDownload}: part of /spaper update download, so no "run /spaper update download" hint. */
 +    private static void check(final boolean manual, final boolean forDownload, final Consumer<String> reply) {
-         final Optional<McVersion> running = running();
-         final OptionalInt build = build();
-         if (running.isEmpty() || build.isEmpty()) {
-             return;
-         }
-         try {
--            final HttpClient client = HttpClient.newBuilder()
--                .connectTimeout(Duration.ofSeconds(10))
--                .followRedirects(HttpClient.Redirect.NORMAL)
--                .build();
--            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), client,
++        final Optional<McVersion> running = running();
++        final OptionalInt build = build();
++        if (running.isEmpty() || build.isEmpty()) {
++            return;
++        }
++        try {
 +            final List<SPaperRelease> releases = new ReleaseClient(releasesUrl(), httpClient(),
                  "SPaper/" + running.get() + "-" + build.getAsInt()).fetch();
              final UpdateChoice choice = UpdateChoice.pick(releases, running.get(), build.getAsInt());
@@ -435,7 +443,7 @@ index 5bdadb2662a125dd4724a52d011e3e508d5eb77c..707052fafab77256dede810aa5a97263
              }
              final @Nullable SPaperRelease newer = choice.newerLine();
              if (newer != null && !newerLineAnnounced) {
-@@ -153,16 +471,20 @@ public final class SPaperOps {
+@@ -153,16 +479,20 @@ public final class SPaperOps {
                  UpdateMessages.newerLine(newer).forEach(LOG::info);
                  LOG.info(UpdateMessages.targetSummary(newer.minecraft(), targetScan(running.get(), newer.minecraft())));
              }
@@ -539,10 +547,10 @@ index 0000000000000000000000000000000000000000..6ad0f73b7266cc8f538cdb349cc3fbc7
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/Downloader.java b/src/main/java/com/swag617/spaper/ops/Downloader.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..92909aac7c8d1a783ea514206d49eacb95754859
+index 0000000000000000000000000000000000000000..b45386fb1ca5b6be02e0335cbc2eed38cb8b404d
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/Downloader.java
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,76 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
@@ -567,7 +575,14 @@ index 0000000000000000000000000000000000000000..92909aac7c8d1a783ea514206d49eacb
 +    private Downloader() {
 +    }
 +
++    /** The longest a whole download may take: about 60 MB at 0.5 Mbit/s. */
++    public static final Duration DEADLINE = Duration.ofMinutes(15);
++
 +    public static Path download(final HttpClient client, final SPaperRelease release, final Path dir) throws IOException {
++        return download(client, release, dir, DEADLINE);
++    }
++
++    public static Path download(final HttpClient client, final SPaperRelease release, final Path dir, final Duration deadline) throws IOException {
 +        Files.createDirectories(dir);
 +        final Path target = dir.resolve(release.assetName());
 +        if (Files.isRegularFile(target) && verified(target, release)) {
@@ -581,13 +596,13 @@ index 0000000000000000000000000000000000000000..92909aac7c8d1a783ea514206d49eacb
 +            .build();
 +        final HttpResponse<Path> response;
 +        try {
-+            response = client.send(request, HttpResponse.BodyHandlers.ofFile(part));
-+        } catch (final InterruptedException e) {
-+            Thread.currentThread().interrupt();
-+            Files.deleteIfExists(part);
-+            throw new IOException("interrupted", e);
++            response = Http.send(client, request, HttpResponse.BodyHandlers.ofFile(part), deadline);
 +        } catch (final IOException e) {
-+            Files.deleteIfExists(part);
++            try {
++                Files.deleteIfExists(part);
++            } catch (final IOException ignored) {
++                // still open on Windows after a cancel; the next download deletes it first
++            }
 +            throw e;
 +        }
 +        if (response.statusCode() != 200) {
@@ -614,10 +629,10 @@ index 0000000000000000000000000000000000000000..92909aac7c8d1a783ea514206d49eacb
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/JarInstall.java b/src/main/java/com/swag617/spaper/ops/JarInstall.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..889a740718c89f3fd62aef4d57c7ae1d67d5808a
+index 0000000000000000000000000000000000000000..90c854907c1ecf5620ec1ddea5f729a3eb069c02
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/JarInstall.java
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,104 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
@@ -671,24 +686,44 @@ index 0000000000000000000000000000000000000000..889a740718c89f3fd62aef4d57c7ae1d
 +        }
 +    }
 +
-+    /** The command a shutdown hook runs on Windows: a hidden PowerShell that installs once {@code pid} has exited. */
-+    public static List<String> windowsHelperCommand(final long pid, final Path source, final Path launchJar, final Path resultFile) {
-+        final String encoded = Base64.getEncoder().encodeToString(windowsHelperScript(pid, source, launchJar, resultFile).getBytes(StandardCharsets.UTF_16LE));
++    /** Where {@link #prepare} puts the new jar: next to the launch jar, so swapping it in is a rename on the same volume. */
++    public static Path preparedCopy(final Path launchJar) {
++        return launchJar.resolveSibling("." + launchJar.getFileName() + ".spaper-staged");
++    }
++
++    /**
++     * Windows, while the server still runs: copies {@code source} next to {@code launchJar}, so once the server exits
++     * the helper only has to swap it in. A restart script that starts java again at once then has far less to beat.
++     */
++    public static Path prepare(final Path source, final Path launchJar) throws IOException {
++        final Path prepared = preparedCopy(launchJar);
++        Files.copy(source, prepared, StandardCopyOption.REPLACE_EXISTING);
++        return prepared;
++    }
++
++    /** The command a shutdown hook runs on Windows: a hidden PowerShell that swaps {@code prepared} in once {@code pid} has exited. */
++    public static List<String> windowsHelperCommand(final long pid, final Path prepared, final Path launchJar, final Path resultFile) {
++        final String encoded = Base64.getEncoder().encodeToString(windowsHelperScript(pid, prepared, launchJar, resultFile).getBytes(StandardCharsets.UTF_16LE));
 +        return List.of("powershell", "-NoProfile", "-NonInteractive", "-Command",
 +            "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','" + encoded + "'");
 +    }
 +
-+    static String windowsHelperScript(final long pid, final Path source, final Path launchJar, final Path resultFile) {
-+        final String temp = launchJar.resolveSibling("." + launchJar.getFileName() + ".spaper-new").toString();
++    /**
++     * File.Replace swaps the file in without deleting the launch jar first (Windows PowerShell 5.1's Move-Item -Force
++     * deletes, then renames). [NullString]::Value passes a real null for "no backup"; a plain $null would be "".
++     */
++    static String windowsHelperScript(final long pid, final Path prepared, final Path launchJar, final Path resultFile) {
 +        return String.join("\n",
 +            "$result = " + quote(resultFile.toString()),
++            "$new = " + quote(prepared.toString()),
++            "$target = " + quote(launchJar.toString()),
 +            "Wait-Process -Id " + pid + " -Timeout 600 -ErrorAction SilentlyContinue",
 +            "$ok = $false",
 +            "$err = ''",
 +            "for ($i = 0; $i -lt 20 -and -not $ok; $i++) {",
 +            "  try {",
-+            "    Copy-Item -LiteralPath " + quote(source.toString()) + " -Destination " + quote(temp) + " -Force -ErrorAction Stop",
-+            "    Move-Item -LiteralPath " + quote(temp) + " -Destination " + quote(launchJar.toString()) + " -Force -ErrorAction Stop",
++            "    if (Test-Path -LiteralPath $target) { [System.IO.File]::Replace($new, $target, [NullString]::Value) }",
++            "    else { Move-Item -LiteralPath $new -Destination $target -ErrorAction Stop }",
 +            "    $ok = $true",
 +            "  } catch {",
 +            "    $err = $_.Exception.Message",
@@ -860,10 +895,10 @@ index 0000000000000000000000000000000000000000..b26393d6d8921d12545e4f4f1bb8e0fb
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/TrialPatch.java b/src/main/java/com/swag617/spaper/ops/TrialPatch.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7cad7204f643a9d7ca9418f1571d2aa7fa1ca6aa
+index 0000000000000000000000000000000000000000..8cb45000d21feae994bf4289aa09e0fdae565676
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/TrialPatch.java
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,126 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
@@ -872,6 +907,7 @@ index 0000000000000000000000000000000000000000..7cad7204f643a9d7ca9418f1571d2aa7
 +import java.nio.file.StandardCopyOption;
 +import java.time.Duration;
 +import java.util.List;
++import java.util.Map;
 +import java.util.Optional;
 +import java.util.OptionalInt;
 +import java.util.concurrent.TimeUnit;
@@ -912,6 +948,13 @@ index 0000000000000000000000000000000000000000..7cad7204f643a9d7ca9418f1571d2aa7
 +        }
 +    }
 +
++    /** JVM option variables the server's own environment may carry (an -Xms above the trial's -Xmx, an agent) don't reach the trial. */
++    public static void scrubEnvironment(final Map<String, String> env) {
++        env.remove("JAVA_TOOL_OPTIONS");
++        env.remove("JDK_JAVA_OPTIONS");
++        env.remove("_JAVA_OPTIONS");
++    }
++
 +    public static Result run(final Path java, final Path jar, final Path workDir, final Path mojangCache, final String mc, final Duration timeout) {
 +        try {
 +            deleteRecursively(workDir);
@@ -921,7 +964,9 @@ index 0000000000000000000000000000000000000000..7cad7204f643a9d7ca9418f1571d2aa7
 +                Files.copy(mojangCache, cacheDir.resolve(mojangCache.getFileName()), StandardCopyOption.REPLACE_EXISTING);
 +            }
 +            final Path log = workDir.resolve("patch.log");
-+            final Process process = new ProcessBuilder(command(java, jar.toAbsolutePath()))
++            final ProcessBuilder builder = new ProcessBuilder(command(java, jar.toAbsolutePath()));
++            scrubEnvironment(builder.environment());
++            final Process process = builder
 +                .directory(workDir.toFile())
 +                .redirectErrorStream(true)
 +                .redirectOutput(log.toFile())
@@ -1205,10 +1250,10 @@ index 0000000000000000000000000000000000000000..0ca9e1dcf2a2f098bf9d8c9cb720c4a7
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/DownloaderTest.java b/src/test/java/com/swag617/spaper/ops/DownloaderTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed04343987de7008684e896e8d160261046b37b1
+index 0000000000000000000000000000000000000000..dea533d04c296b166a499bbf4480c249076fceed
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/DownloaderTest.java
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,139 @@
 +package com.swag617.spaper.ops;
 +
 +import com.swag617.spaper.compat.McVersion;
@@ -1253,8 +1298,31 @@ index 0000000000000000000000000000000000000000..ed04343987de7008684e896e8d160261
 +        return "http://127.0.0.1:" + this.server.getAddress().getPort() + "/jar";
 +    }
 +
++    private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
++
++    /** Serves headers and the first bytes of a body, then stalls until the test ends. */
++    private String serveStalled(final int length) throws IOException {
++        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        this.server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
++        this.server.createContext("/stall", exchange -> {
++            exchange.sendResponseHeaders(200, length);
++            final OutputStream out = exchange.getResponseBody();
++            out.write(new byte[Math.min(10, length)]);
++            out.flush();
++            try {
++                this.release.await(30, java.util.concurrent.TimeUnit.SECONDS);
++            } catch (final InterruptedException e) {
++                Thread.currentThread().interrupt();
++            }
++            exchange.close();
++        });
++        this.server.start();
++        return "http://127.0.0.1:" + this.server.getAddress().getPort() + "/stall";
++    }
++
 +    @AfterEach
 +    void stop() {
++        this.release.countDown();
 +        if (this.server != null) {
 +            this.server.stop(0);
 +        }
@@ -1272,6 +1340,17 @@ index 0000000000000000000000000000000000000000..ed04343987de7008684e896e8d160261
 +
 +    private SPaperRelease release(final String url, final long size, final String sha) {
 +        return new SPaperRelease("v1.21.11-build.4", McVersion.parse("1.21.11").orElseThrow(), 4, NAME, url, size, sha);
++    }
++
++    @Test
++    void stalledDownloadTimesOut() throws IOException {
++        final String url = this.serveStalled(BODY.length);
++        final long start = System.nanoTime();
++        final IOException e = assertThrows(IOException.class, () -> Downloader.download(HttpClient.newHttpClient(),
++            this.release(url, BODY.length, sha(BODY)), this.dir, java.time.Duration.ofSeconds(1)));
++        assertTrue(e.getMessage().contains("timed out"), e.getMessage());
++        assertTrue(System.nanoTime() - start < 10_000_000_000L, "took " + (System.nanoTime() - start) / 1_000_000 + " ms");
++        assertTrue(Files.notExists(this.dir.resolve(NAME)));
 +    }
 +
 +    @Test
@@ -1316,10 +1395,10 @@ index 0000000000000000000000000000000000000000..ed04343987de7008684e896e8d160261
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/JarInstallTest.java b/src/test/java/com/swag617/spaper/ops/JarInstallTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b1eaf99b0bd9a9c42f196f4982ac9fcb99fa51af
+index 0000000000000000000000000000000000000000..bc7cc6c0d28343ffcb1f6e635d2bde0572259230
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/JarInstallTest.java
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,81 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
@@ -1334,6 +1413,7 @@ index 0000000000000000000000000000000000000000..b1eaf99b0bd9a9c42f196f4982ac9fcb
 +import org.junit.jupiter.api.io.TempDir;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +class JarInstallTest {
@@ -1361,19 +1441,43 @@ index 0000000000000000000000000000000000000000..b1eaf99b0bd9a9c42f196f4982ac9fcb
 +        assertEquals(JarInstall.Method.NOW, JarInstall.plan(Optional.of(jar), false));
 +    }
 +
++    private static String psQuoted(final Path path) {
++        return "'" + path.toString().replace("'", "''") + "'";
++    }
++
++    private static String script(final List<String> cmd) {
++        final String joined = String.join(" ", cmd);
++        final String encoded = joined.substring(joined.indexOf("-EncodedCommand','") + "-EncodedCommand','".length(), joined.lastIndexOf('\''));
++        return new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_16LE);
++    }
++
 +    @Test
 +    void windowsHelperCommandQuotesPaths() {
 +        final Path base = Path.of("C:\\Minecraft Servers\\O'Brien");
-+        final List<String> cmd = JarInstall.windowsHelperCommand(4242L, base.resolve("spaper-data\\updates\\download\\new.jar"),
-+            base.resolve("spaper.jar"), base.resolve("spaper-data\\updates\\apply-result.txt"));
++        final Path launch = base.resolve("spaper.jar");
++        final Path prepared = JarInstall.preparedCopy(launch);
++        final List<String> cmd = JarInstall.windowsHelperCommand(4242L, prepared, launch, base.resolve("apply-result.txt"));
 +        assertEquals("powershell", cmd.get(0));
-+        final String joined = String.join(" ", cmd);
-+        assertTrue(joined.contains("-WindowStyle Hidden"), joined);
-+        final String encoded = joined.substring(joined.indexOf("-EncodedCommand','") + "-EncodedCommand','".length(), joined.lastIndexOf('\''));
-+        final String script = new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_16LE);
-+        assertTrue(script.contains("'C:\\Minecraft Servers\\O''Brien\\spaper.jar'"), script);
-+        assertTrue(script.contains("'C:\\Minecraft Servers\\O''Brien\\spaper-data\\updates\\download\\new.jar'"), script);
++        assertTrue(String.join(" ", cmd).contains("-WindowStyle Hidden"), String.join(" ", cmd));
++        final String script = script(cmd);
++        assertTrue(script.contains(psQuoted(launch)), script);
++        assertTrue(script.contains(psQuoted(prepared)), script);
++        assertTrue(script.contains("O''Brien"), script);
 +        assertTrue(script.contains("-Id 4242"), script);
++    }
++
++    @Test
++    void helperOnlySwapsAPreparedCopy() throws IOException {
++        final Path launch = Files.writeString(this.dir.resolve("spaper.jar"), "old");
++        final Path source = Files.writeString(Files.createDirectories(this.dir.resolve("download")).resolve("new.jar"), "new");
++        final Path prepared = JarInstall.prepare(source, launch);
++        assertEquals(this.dir.resolve(".spaper.jar.spaper-staged"), prepared);
++        assertEquals("new", Files.readString(prepared));
++        assertEquals("old", Files.readString(launch));
++        final String script = script(JarInstall.windowsHelperCommand(1L, prepared, launch, this.dir.resolve("apply-result.txt")));
++        assertFalse(script.contains("Copy-Item"), script); // nothing slow left for after the server exits
++        assertTrue(script.contains("[System.IO.File]::Replace("), script); // never deletes the launch jar first
++        assertTrue(script.contains("[NullString]::Value"), script);
 +    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/KnownIssuesGateTest.java b/src/test/java/com/swag617/spaper/ops/KnownIssuesGateTest.java
@@ -1502,17 +1606,19 @@ index 0000000000000000000000000000000000000000..e984bae7d0979ae95fff38b8cd66d490
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/TrialPatchTest.java b/src/test/java/com/swag617/spaper/ops/TrialPatchTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6a9dffb7600ebb2b2a12bd5610c5793b1297a9c
+index 0000000000000000000000000000000000000000..3ae96c30a9867a1ceae399e138bcda82f4f3d352
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/TrialPatchTest.java
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,56 @@
 +package com.swag617.spaper.ops;
 +
 +import java.io.IOException;
 +import java.io.OutputStream;
 +import java.nio.file.Files;
 +import java.nio.file.Path;
++import java.util.HashMap;
 +import java.util.List;
++import java.util.Map;
 +import java.util.OptionalInt;
 +import java.util.jar.Attributes;
 +import java.util.jar.JarOutputStream;
@@ -1543,6 +1649,14 @@ index 0000000000000000000000000000000000000000..c6a9dffb7600ebb2b2a12bd5610c5793
 +        final Path java = Path.of("C:", "jdk", "bin", "java.exe");
 +        final Path jar = Path.of("spaper-data", "updates", "download", "a.jar");
 +        assertEquals(List.of(java.toString(), "-Xmx512m", "-Dpaperclip.patchonly=true", "-jar", jar.toString()), TrialPatch.command(java, jar));
++    }
++
++    @Test
++    void trialJvmIgnoresJavaOptionVariables() {
++        final Map<String, String> env = new HashMap<>(Map.of("JAVA_TOOL_OPTIONS", "-Xms4G", "JDK_JAVA_OPTIONS", "-javaagent:agent.jar",
++            "_JAVA_OPTIONS", "-Xmx8G", "PATH", "bin"));
++        TrialPatch.scrubEnvironment(env);
++        assertEquals(Map.of("PATH", "bin"), env);
 +    }
 +
 +    @Test

@@ -5,10 +5,10 @@ Subject: [PATCH] Operations: auto-update config and startup hook
 
 
 diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
-index c9a97feefc838de63419a5032cacefe4b5b12b60..15c4ca9004614a727a17f9c88eb26d195f4514ad 100644
+index c9a97feefc838de63419a5032cacefe4b5b12b60..bbc4a70844d43e070e58c87e5068dcd356bddeb7 100644
 --- a/com/swag617/spaper/SPaperConfig.java
 +++ b/com/swag617/spaper/SPaperConfig.java
-@@ -247,6 +247,34 @@ public final class SPaperConfig {
+@@ -247,6 +247,38 @@ public final class SPaperConfig {
          compatibilityVersionShims = section.getValues(false);
      }
  
@@ -18,19 +18,23 @@ index c9a97feefc838de63419a5032cacefe4b5b12b60..15c4ca9004614a727a17f9c88eb26d19
 +    private static void operationsAutoUpdate() {
 +        final String path = "operations.auto-update.mode";
 +        final boolean fresh = !config.contains(path);
-+        final String value = getString(path, "notify");
++        getString(path, "notify");
 +        if (fresh) {
 +            config.setComments(path, java.util.List.of(
 +                "off: no update checks. notify: check GitHub and tell you. download: also download,",
 +                "check and stage new builds for the next restart (SPaper never restarts the server)."));
 +        }
-+        final String mode = value.trim().toLowerCase(java.util.Locale.ROOT);
-+        if (!mode.equals("off") && !mode.equals("notify") && !mode.equals("download")) {
++        // A bare off is read as the boolean false (YAML 1.1); fromConfig takes it as off.
++        final java.util.Optional<com.swag617.spaper.ops.UpdateMode> mode = com.swag617.spaper.ops.UpdateMode.fromConfig(config.get(path));
++        if (mode.isEmpty()) {
 +            MinecraftServer.LOGGER.warn("[SPaper] operations.auto-update.mode must be off, notify or download; using notify");
 +            operationsAutoUpdateMode = "notify";
 +            return;
 +        }
-+        operationsAutoUpdateMode = mode;
++        if (config.get(path) instanceof Boolean) {
++            config.set(path, "off"); // saved quoted, so the file keeps saying off
++        }
++        operationsAutoUpdateMode = mode.get().label();
 +    }
 +
 +    private static String getString(String key, String defaultValue) {

@@ -5,7 +5,7 @@ Subject: [PATCH] Operations: after-restart check and rollback
 
 
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd104021fb9d8c7 100644
+index 82bafc4158c6ebec6727316f702e21143c24064b..9b732f5a29de8a6901a0a4582dc561c4740e2d26 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -11,6 +11,7 @@ import com.swag617.spaper.compat.TargetScanner;
@@ -16,7 +16,15 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
  import com.swag617.spaper.ops.Downloader;
  import com.swag617.spaper.ops.JarInstall;
  import com.swag617.spaper.ops.KnownIssuesGate;
-@@ -85,6 +86,9 @@ public final class SPaperOps {
+@@ -19,6 +20,7 @@ import com.swag617.spaper.ops.Replies;
+ import com.swag617.spaper.ops.SPaperRelease;
+ import com.swag617.spaper.ops.UpdateChoice;
+ import com.swag617.spaper.ops.UpdateMessages;
++import com.swag617.spaper.ops.UpdateRules;
+ import com.swag617.spaper.ops.UpdateMode;
+ import com.swag617.spaper.ops.TrialPatch;
+ import com.swag617.spaper.ops.UpdatePolicy;
+@@ -85,6 +87,9 @@ public final class SPaperOps {
      private static volatile @Nullable Path pendingSource;
      private static volatile @Nullable Path pendingTarget;
      private static volatile boolean hookRegistered;
@@ -26,7 +34,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
  
      private SPaperOps() {
      }
-@@ -97,6 +101,10 @@ public final class SPaperOps {
+@@ -97,6 +102,10 @@ public final class SPaperOps {
                  jars.add(new PluginJar(plugin.getName(), plugin.getPluginMeta().getVersion(), CompatScanner.resolveJarFile(plugin)));
              }
              plugins = List.copyOf(jars);
@@ -37,7 +45,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
              final @Nullable Diagnostics diagnostics = Diagnostics.current();
              final @Nullable BootReport report = diagnostics == null ? null : diagnostics.lastReport();
              if (report != null) {
-@@ -106,9 +114,16 @@ public final class SPaperOps {
+@@ -106,9 +115,16 @@ public final class SPaperOps {
                  }
                  okAtBoot = Map.copyOf(ok);
                  okKnownAtBoot = true;
@@ -56,7 +64,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
              }
              final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
                  final Thread t = new Thread(r, "SPaper Update");
-@@ -116,6 +131,10 @@ public final class SPaperOps {
+@@ -116,6 +132,10 @@ public final class SPaperOps {
                  return t;
              });
              thread = executor;
@@ -67,7 +75,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
              executor.scheduleWithFixedDelay(() -> check(false, false, line -> { }), FIRST_CHECK_SECONDS, CHECK_EVERY_HOURS * 3600L, TimeUnit.SECONDS);
          } catch (final RuntimeException | LinkageError e) {
              LOG.warn("Update checks failed to start", e);
-@@ -156,7 +175,7 @@ public final class SPaperOps {
+@@ -156,7 +176,7 @@ public final class SPaperOps {
              stateLines(), COMMANDS, ZoneId.systemDefault());
      }
  
@@ -76,7 +84,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
  
      private static List<String> stateLines() {
          final List<String> out = new ArrayList<>();
-@@ -177,12 +196,16 @@ public final class SPaperOps {
+@@ -177,12 +197,16 @@ public final class SPaperOps {
          if (hold != null) {
              out.add(hold);
          }
@@ -94,7 +102,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
          if (executor == null) {
              return;
          }
-@@ -203,7 +226,7 @@ public final class SPaperOps {
+@@ -203,7 +227,7 @@ public final class SPaperOps {
  
      /** {@code /spaper update cancel}: keep the build that is running now; undo whatever was set up for the next restart. */
      public static void cancel(final Consumer<String> reply) {
@@ -103,7 +111,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
          if (executor == null) {
              return;
          }
-@@ -237,6 +260,187 @@ public final class SPaperOps {
+@@ -237,6 +261,197 @@ public final class SPaperOps {
          });
      }
  
@@ -116,8 +124,17 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
 +            final UpdateState state = UpdateState.load(stateFile());
 +            final int running = build().orElse(0);
 +            final @Nullable String applied = readApplyResult();
-+            if (state.rollbackTo() != 0) {
-+                if (running == state.rollbackTo()) {
++            final UpdateRules.RollbackCheck rollback = UpdateRules.rollbackCheck(state, running);
++            if (rollback == UpdateRules.RollbackCheck.SUPERSEDED) {
++                say(line -> afterRestartLine = "After restart: " + line, "SPaper build " + running + " is running, not build " + state.rollbackTo()
++                    + " that the rollback was waiting to put back, so the rollback is dropped.");
++                state.rollbackTo(0);
++                state.stagedBuild(0);
++                state.save(stateFile());
++                return;
++            }
++            if (rollback != UpdateRules.RollbackCheck.NONE) {
++                if (rollback == UpdateRules.RollbackCheck.DONE) {
 +                    final @Nullable String reason = state.held().entrySet().stream().filter(e -> e.getKey() > running)
 +                        .max(Map.Entry.comparingByKey()).map(Map.Entry::getValue).orElse(null);
 +                    say(line -> afterRestartLine = "After restart: " + line, "SPaper build " + running + " is running again after the rollback"
@@ -134,7 +151,8 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
 +                }
 +                return;
 +            }
-+            AfterRestart.Outcome outcome = AfterRestart.evaluate(state, running, okKnownAtBoot ? okAtBoot : null, okKnownAtBoot ? failedAtBoot : null, versionsAtBoot);
++            AfterRestart.Outcome outcome = AfterRestart.evaluate(state, running, okKnownAtBoot ? okAtBoot : null, okKnownAtBoot ? failedAtBoot : null, versionsAtBoot,
++                name -> stillInstalled(state, name));
 +            switch (outcome.kind()) {
 +                case NOTHING_STAGED -> {
 +                    if (state.stagedBuild() != 0) {
@@ -265,7 +283,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
 +        if (applied.equals("ok")) {
 +            return ": the launched jar was replaced but the server started from another file";
 +        }
-+        return ": the installer reported: " + applied;
++        return ": " + UpdateMessages.applyFailed(applied, String.valueOf(jar), launch.map(Path::toString).orElse("your server jar"));
 +    }
 +
 +    private static Optional<Path> currentLaunchJar() {
@@ -291,7 +309,7 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
      /** Puts the running build's jar back under the launched name (or disarms the pending Windows install). */
      private static void putBack(final UpdateState state, final @Nullable Path runningJar) throws IOException {
          final @Nullable Path launch = state.launchJar();
-@@ -249,15 +453,18 @@ public final class SPaperOps {
+@@ -249,15 +464,18 @@ public final class SPaperOps {
          }
      }
  
@@ -316,7 +334,23 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
          }
          return executor;
      }
-@@ -329,8 +536,7 @@ public final class SPaperOps {
+@@ -287,6 +505,15 @@ public final class SPaperOps {
+         }
+         final Path updates = updatesDir();
+         final UpdateState state = UpdateState.load(stateFile());
++        final Optional<String> blocked = UpdateRules.stagingBlocked(state, build.getAsInt());
++        if (blocked.isPresent()) {
++            hold(reply, update, blocked.get());
++            if (explicit) {
++                reply.accept("Restart onto build " + state.rollbackTo() + " first, or run /spaper update cancel to keep build " + build.getAsInt()
++                    + ", then run /spaper update download again.");
++            }
++            return;
++        }
+         if (state.stagedBuild() == update.build()) {
+             if (explicit) {
+                 reply.accept("SPaper build " + update.build() + " is already staged for the next restart.");
+@@ -329,8 +556,7 @@ public final class SPaperOps {
                  return;
              }
              lastHold = null;
@@ -326,6 +360,43 @@ index 5f62e814aa9df5f519cbf7ec816fded2e3b40bf7..0457330fb3a5a794ad9110bfccd10402
              final JarInstall.Method method = JarInstall.plan(launch, JarInstall.isWindows());
              @Nullable Path previous = null;
              if (launch.isPresent()) {
+@@ -352,6 +578,7 @@ public final class SPaperOps {
+             state.previousFile(previous);
+             state.method(method);
+             state.okPlugins(okAtBoot);
++            state.okJars(okJars());
+             state.okKnown(okKnownAtBoot);
+             state.rollbackTo(0);
+             state.save(stateFile());
+@@ -392,6 +619,28 @@ public final class SPaperOps {
+         }
+     }
+ 
++    /** The jars of the plugins that came up on this boot, for telling "didn't load" from "removed" after the restart. */
++    private static Map<String, UpdateState.PluginFile> okJars() {
++        final Map<String, UpdateState.PluginFile> jars = new HashMap<>();
++        for (final PluginJar plugin : plugins) {
++            final @Nullable File jar = plugin.jar();
++            if (jar != null && okAtBoot.containsKey(plugin.name()) && jar.isFile()) {
++                jars.put(plugin.name(), new UpdateState.PluginFile(jar.toPath().toAbsolutePath(), jar.length()));
++            }
++        }
++        return jars;
++    }
++
++    /** Whether a plugin's jar is still where it was when the build was staged, the same size. */
++    private static boolean stillInstalled(final UpdateState state, final String name) {
++        final UpdateState.@Nullable PluginFile jar = state.okJars().get(name);
++        try {
++            return jar != null && Files.isRegularFile(jar.path()) && Files.size(jar.path()) == jar.size();
++        } catch (final IOException e) {
++            return false;
++        }
++    }
++
+     private static void startInstallHelper() {
+         final @Nullable Path source = pendingSource;
+         final @Nullable Path target = pendingTarget;
 diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
 index 161be5aff7e00b1eef42b1d611f7ea7cb0506d73..540425c803ed1ffd12c01c2e455ee25b66adfce0 100644
 --- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
@@ -352,10 +423,10 @@ index 161be5aff7e00b1eef42b1d611f7ea7cb0506d73..540425c803ed1ffd12c01c2e455ee25b
      }
 diff --git a/src/main/java/com/swag617/spaper/ops/AfterRestart.java b/src/main/java/com/swag617/spaper/ops/AfterRestart.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..67da131acb50158abea2ba32bb0fcbbf165ea657
+index 0000000000000000000000000000000000000000..7f415b9c113c7df112c75d0bce10ae35412710e4
 --- /dev/null
 +++ b/src/main/java/com/swag617/spaper/ops/AfterRestart.java
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,77 @@
 +package com.swag617.spaper.ops;
 +
 +import java.util.ArrayList;
@@ -363,6 +434,7 @@ index 0000000000000000000000000000000000000000..67da131acb50158abea2ba32bb0fcbbf
 +import java.util.Map;
 +import java.util.Objects;
 +import java.util.TreeMap;
++import java.util.function.Predicate;
 +import org.checkerframework.checker.nullness.qual.NonNull;
 +import org.checkerframework.checker.nullness.qual.Nullable;
 +import org.checkerframework.framework.qual.DefaultQualifier;
@@ -390,6 +462,17 @@ index 0000000000000000000000000000000000000000..67da131acb50158abea2ba32bb0fcbbf
 +     */
 +    public static Outcome evaluate(final UpdateState state, final int runningBuild, final @Nullable Map<String, String> okNow,
 +                                   final @Nullable Map<String, String> failedNow, final Map<String, String> versionsNow) {
++        return evaluate(state, runningBuild, okNow, failedNow, versionsNow, name -> false);
++    }
++
++    /**
++     * {@code versionsNow} has every plugin registered on this boot (enabled or failed). {@code stillInstalled} tells
++     * whether a plugin that was OK before still has its jar, unchanged: one that does but isn't registered now
++     * didn't load on the new build, which counts as a new failure; one whose jar is gone was removed.
++     */
++    public static Outcome evaluate(final UpdateState state, final int runningBuild, final @Nullable Map<String, String> okNow,
++                                   final @Nullable Map<String, String> failedNow, final Map<String, String> versionsNow,
++                                   final Predicate<String> stillInstalled) {
 +        if (state.stagedBuild() == 0) {
 +            return new Outcome(Kind.NOTHING_STAGED, List.of(), "nothing was staged");
 +        }
@@ -402,13 +485,19 @@ index 0000000000000000000000000000000000000000..67da131acb50158abea2ba32bb0fcbbf
 +        if (okNow == null || failedNow == null || !state.okKnown()) {
 +            return new Outcome(Kind.NOT_COMPARED, List.of(), "there was no boot report to compare");
 +        }
-+        final List<String> fresh = new ArrayList<>();
-+        for (final Map.Entry<String, String> failed : new TreeMap<>(failedNow).entrySet()) {
++        final TreeMap<String, String> byName = new TreeMap<>();
++        for (final Map.Entry<String, String> failed : failedNow.entrySet()) {
 +            final @Nullable String before = state.okPlugins().get(failed.getKey());
 +            if (before != null && Objects.equals(before, versionsNow.get(failed.getKey()))) {
-+                fresh.add(failed.getKey() + ": " + failed.getValue());
++                byName.put(failed.getKey(), failed.getKey() + ": " + failed.getValue());
 +            }
 +        }
++        for (final String name : state.okPlugins().keySet()) {
++            if (!versionsNow.containsKey(name) && !failedNow.containsKey(name) && stillInstalled.test(name)) {
++                byName.put(name, name + ": didn't load (see logs/latest.log)");
++            }
++        }
++        final List<String> fresh = new ArrayList<>(byName.values());
 +        if (fresh.isEmpty()) {
 +            return new Outcome(Kind.APPLIED_OK, List.of(), "every plugin that came up before came up again");
 +        }
@@ -416,10 +505,26 @@ index 0000000000000000000000000000000000000000..67da131acb50158abea2ba32bb0fcbbf
 +    }
 +}
 diff --git a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
-index bbe1ea199441e86d80509a4b241bf5ac38adaa21..655bd8039cd66a21dbce33c1fd28d15f854fd050 100644
+index bbe1ea199441e86d80509a4b241bf5ac38adaa21..d9f91c8f5e1aad8af07a02ed2bc1fe0f6e445b89 100644
 --- a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
 +++ b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
-@@ -60,4 +60,35 @@ public final class UpdateMessages {
+@@ -38,6 +38,15 @@ public final class UpdateMessages {
+             + " /spaper update download installs it anyway.");
+     }
+ 
++    /** Why a Windows install didn't take, from the helper's {@code apply-result.txt}; {@code source} and {@code target} as the admin should copy them. */
++    public static String applyFailed(final String applied, final String source, final String target) {
++        if (applied.contains("being used by another process")) {
++            return "the server was started again before the jar could be swapped, probably by a restart script or loop."
++                + " Give it a few seconds' pause before it starts java again, or stop the server and copy " + source + " over " + target;
++        }
++        return "the installer reported: " + applied;
++    }
++
+     public static String held(final int build, final String reason) {
+         return "SPaper build " + build + " is held: " + reason + ".";
+     }
+@@ -60,4 +69,35 @@ public final class UpdateMessages {
      public static String checkFailed(final String reason) {
          return "Couldn't check for SPaper updates: " + reason + ". Trying again in 6 hours.";
      }
@@ -455,12 +560,152 @@ index bbe1ea199441e86d80509a4b241bf5ac38adaa21..655bd8039cd66a21dbce33c1fd28d15f
 +        return plugins == 1 ? "1 plugin" : plugins + " plugins";
 +    }
  }
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateRules.java b/src/main/java/com/swag617/spaper/ops/UpdateRules.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e61b7f353e182c9fecde323de9f35b5a7ebffd52
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/UpdateRules.java
+@@ -0,0 +1,43 @@
++package com.swag617.spaper.ops;
++
++import java.util.Optional;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/** Decisions about a pending rollback, kept out of the host so multi-build sequences are testable. */
++@DefaultQualifier(NonNull.class)
++public final class UpdateRules {
++    /** Where a pending rollback stands on this boot. */
++    public enum RollbackCheck {
++        /** No rollback is pending. */
++        NONE,
++        /** The server runs the build the rollback put back. */
++        DONE,
++        /** The server still runs the build that was rolled back (its install didn't take yet). */
++        NOT_YET,
++        /** The server runs some other build (installed by hand): the rollback no longer applies. */
++        SUPERSEDED
++    }
++
++    private UpdateRules() {
++    }
++
++    /** Why a new build can't be staged now: a rollback is waiting for the next restart. Staging would drop it. */
++    public static Optional<String> stagingBlocked(final UpdateState state, final int running) {
++        if (state.rollbackTo() != 0 && state.rollbackTo() != running) {
++            return Optional.of("a rollback to build " + state.rollbackTo() + " is waiting for the next restart");
++        }
++        return Optional.empty();
++    }
++
++    /** A rollback marks the build it rolls back as held, so a held running build means the rollback hasn't happened yet. */
++    public static RollbackCheck rollbackCheck(final UpdateState state, final int running) {
++        if (state.rollbackTo() == 0) {
++            return RollbackCheck.NONE;
++        }
++        if (running == state.rollbackTo()) {
++            return RollbackCheck.DONE;
++        }
++        return state.held().containsKey(running) ? RollbackCheck.NOT_YET : RollbackCheck.SUPERSEDED;
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateState.java b/src/main/java/com/swag617/spaper/ops/UpdateState.java
+index ec39266ba411f1ebeb0670493134a228d56ad956..7ddd127874c645bb269e9133729daffa762c3849 100644
+--- a/src/main/java/com/swag617/spaper/ops/UpdateState.java
++++ b/src/main/java/com/swag617/spaper/ops/UpdateState.java
+@@ -21,6 +21,10 @@ import org.checkerframework.framework.qual.DefaultQualifier;
+  */
+ @DefaultQualifier(NonNull.class)
+ public final class UpdateState {
++    /** A plugin jar as it was when a build was staged. */
++    public record PluginFile(Path path, long size) {
++    }
++
+     private int stagedBuild;
+     private @Nullable Path stagedFile;
+     private int fromBuild;
+@@ -28,6 +32,7 @@ public final class UpdateState {
+     private @Nullable Path previousFile;
+     private JarInstall.Method method = JarInstall.Method.MANUAL;
+     private Map<String, String> okPlugins = Map.of();
++    private Map<String, PluginFile> okJars = Map.of();
+     private boolean okKnown;
+     private Map<Integer, String> held = Map.of();
+     private int rollbackTo;
+@@ -56,10 +61,16 @@ public final class UpdateState {
+         s.okKnown = Boolean.parseBoolean(p.getProperty("ok.known", "false"));
+         s.rollbackTo = integer(p.getProperty("rollback.to"));
+         final Map<String, String> ok = new HashMap<>();
++        final Map<String, PluginFile> jars = new HashMap<>();
+         final Map<Integer, String> holds = new HashMap<>();
+         for (final String key : p.stringPropertyNames()) {
+             if (key.startsWith("ok.plugin.")) {
+                 ok.put(key.substring("ok.plugin.".length()), p.getProperty(key));
++            } else if (key.startsWith("ok.jar.")) {
++                final @Nullable PluginFile jar = pluginFile(p.getProperty(key));
++                if (jar != null) {
++                    jars.put(key.substring("ok.jar.".length()), jar);
++                }
+             } else if (key.startsWith("held.")) {
+                 final int build = integer(key.substring("held.".length()));
+                 if (build > 0) {
+@@ -68,6 +79,7 @@ public final class UpdateState {
+             }
+         }
+         s.okPlugins = Map.copyOf(ok);
++        s.okJars = Map.copyOf(jars);
+         s.held = Map.copyOf(holds);
+         return s;
+     }
+@@ -85,6 +97,9 @@ public final class UpdateState {
+         for (final Map.Entry<String, String> e : new TreeMap<>(this.okPlugins).entrySet()) {
+             p.setProperty("ok.plugin." + e.getKey(), e.getValue());
+         }
++        for (final Map.Entry<String, PluginFile> e : new TreeMap<>(this.okJars).entrySet()) {
++            p.setProperty("ok.jar." + e.getKey(), e.getValue().size() + "|" + e.getValue().path());
++        }
+         for (final Map.Entry<Integer, String> e : new TreeMap<>(this.held).entrySet()) {
+             p.setProperty("held." + e.getKey(), e.getValue());
+         }
+@@ -117,6 +132,23 @@ public final class UpdateState {
+         }
+     }
+ 
++    /** {@code "<size>|<path>"}; null if it doesn't parse. */
++    private static @Nullable PluginFile pluginFile(final @Nullable String value) {
++        if (value == null) {
++            return null;
++        }
++        final int bar = value.indexOf('|');
++        final @Nullable Path file = bar < 0 ? null : path(value.substring(bar + 1));
++        if (file == null) {
++            return null;
++        }
++        try {
++            return new PluginFile(file, Long.parseLong(value.substring(0, bar)));
++        } catch (final NumberFormatException e) {
++            return null;
++        }
++    }
++
+     private static @Nullable Path path(final @Nullable String value) {
+         return value == null || value.isBlank() ? null : Path.of(value);
+     }
+@@ -135,6 +167,8 @@ public final class UpdateState {
+     public void method(final JarInstall.Method value) { this.method = value; }
+     public Map<String, String> okPlugins() { return this.okPlugins; }
+     public void okPlugins(final Map<String, String> value) { this.okPlugins = Map.copyOf(value); }
++    public Map<String, PluginFile> okJars() { return this.okJars; }
++    public void okJars(final Map<String, PluginFile> value) { this.okJars = Map.copyOf(value); }
+     public boolean okKnown() { return this.okKnown; }
+     public void okKnown(final boolean value) { this.okKnown = value; }
+     public Map<Integer, String> held() { return this.held; }
 diff --git a/src/test/java/com/swag617/spaper/ops/AfterRestartTest.java b/src/test/java/com/swag617/spaper/ops/AfterRestartTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a5021a64131baa9b7bbfcd9ee061d77b6b45602e
+index 0000000000000000000000000000000000000000..8f39559c0cae04962cbe50a9c0d2f70db7257dc0
 --- /dev/null
 +++ b/src/test/java/com/swag617/spaper/ops/AfterRestartTest.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,105 @@
 +package com.swag617.spaper.ops;
 +
 +import java.nio.file.Path;
@@ -514,6 +759,22 @@ index 0000000000000000000000000000000000000000..a5021a64131baa9b7bbfcd9ee061d77b
 +    }
 +
 +    @Test
++    void pluginThatNoLongerLoadsIsANewFailure() {
++        // Foo and Gone were OK before; neither is registered now. Foo's jar is still there, Gone's was removed.
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0", "Bar", "2.0", "Gone", "3.0"), true), 4,
++            Map.of("Bar", "2.0"), Map.of(), Map.of("Bar", "2.0"), name -> !name.equals("Gone"));
++        assertEquals(AfterRestart.Kind.APPLIED_NEW_FAILURES, o.kind());
++        assertEquals(List.of("Foo: didn't load (see logs/latest.log)"), o.newFailures());
++    }
++
++    @Test
++    void loadAndEnableFailuresSortedByName() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Zed", "1.0", "Alpha", "1.0", "Mid", "1.0"), true), 4,
++            Map.of("Mid", "1.0"), Map.of("Zed", "NullPointerException during enable"), Map.of("Mid", "1.0", "Zed", "1.0"), name -> true);
++        assertEquals(List.of("Alpha: didn't load (see logs/latest.log)", "Zed: NullPointerException during enable"), o.newFailures());
++    }
++
++    @Test
 +    void degradedNotCounted() {
 +        // A degraded plugin enabled, so it is neither OK-missing-and-failed nor failed: it's not in failedNow.
 +        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0"), true), 4,
@@ -551,7 +812,7 @@ index 0000000000000000000000000000000000000000..a5021a64131baa9b7bbfcd9ee061d77b
 +    }
 +}
 diff --git a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
-index bb05c1a406efc30aacbb4ca9fc7a42e2f767b8db..efc6ac121ea24a3f1437635aa3945e87378b76bd 100644
+index bb05c1a406efc30aacbb4ca9fc7a42e2f767b8db..fab0c016525d74c26b3aaa77407fbeb30965575d 100644
 --- a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
 +++ b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
 @@ -9,6 +9,7 @@ import java.util.List;
@@ -562,7 +823,24 @@ index bb05c1a406efc30aacbb4ca9fc7a42e2f767b8db..efc6ac121ea24a3f1437635aa3945e87
  
  class UpdateMessagesTest {
      private static McVersion v(final String s) {
-@@ -77,4 +78,29 @@ class UpdateMessagesTest {
+@@ -47,6 +48,16 @@ class UpdateMessagesTest {
+             + " /spaper update download installs it anyway.", lines.get(1));
+     }
+ 
++    @Test
++    void applyFailedBecauseTheServerWasStartedAgain() {
++        assertEquals("the server was started again before the jar could be swapped, probably by a restart script or loop."
++                + " Give it a few seconds' pause before it starts java again, or stop the server and copy new.jar over server.jar",
++            UpdateMessages.applyFailed("failed: Exception calling \"Replace\" with \"3\" argument(s): \"The process cannot access the file"
++                + " because it is being used by another process.\"", "new.jar", "server.jar"));
++        assertEquals("the installer reported: failed: Access to the path is denied.",
++            UpdateMessages.applyFailed("failed: Access to the path is denied.", "new.jar", "server.jar"));
++    }
++
+     @Test
+     void heldLines() {
+         assertEquals("SPaper build 902 is held: its known-issues list flags UpdateProbe.", UpdateMessages.held(902, "its known-issues list flags UpdateProbe"));
+@@ -77,4 +88,29 @@ class UpdateMessagesTest {
      void checkFailed() {
          assertEquals("Couldn't check for SPaper updates: timed out. Trying again in 6 hours.", UpdateMessages.checkFailed("timed out"));
      }
@@ -592,3 +870,62 @@ index bb05c1a406efc30aacbb4ca9fc7a42e2f767b8db..efc6ac121ea24a3f1437635aa3945e87
 +        assertTrue(notApplied.contains("access denied"), notApplied);
 +    }
  }
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateRulesTest.java b/src/test/java/com/swag617/spaper/ops/UpdateRulesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2d8a21b96e47555eb06755c8ab35a28850b0045
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/UpdateRulesTest.java
+@@ -0,0 +1,33 @@
++package com.swag617.spaper.ops;
++
++import java.util.Map;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class UpdateRulesTest {
++    /** Build 903 broke a plugin; a rollback to 901 is waiting for the next restart. */
++    private static UpdateState rollingBack() {
++        final UpdateState s = new UpdateState();
++        s.fromBuild(901);
++        s.rollbackTo(901);
++        s.held(Map.of(903, "UpdateProbe: IllegalStateException during enable"));
++        return s;
++    }
++
++    @Test
++    void stagingWaitsForAPendingRollback() {
++        assertEquals(Optional.of("a rollback to build 901 is waiting for the next restart"), UpdateRules.stagingBlocked(rollingBack(), 903));
++        assertEquals(Optional.empty(), UpdateRules.stagingBlocked(rollingBack(), 901));
++        assertEquals(Optional.empty(), UpdateRules.stagingBlocked(new UpdateState(), 903));
++    }
++
++    @Test
++    void rollbackCheck() {
++        assertEquals(UpdateRules.RollbackCheck.NONE, UpdateRules.rollbackCheck(new UpdateState(), 903));
++        assertEquals(UpdateRules.RollbackCheck.DONE, UpdateRules.rollbackCheck(rollingBack(), 901));
++        assertEquals(UpdateRules.RollbackCheck.NOT_YET, UpdateRules.rollbackCheck(rollingBack(), 903));
++        assertEquals(UpdateRules.RollbackCheck.SUPERSEDED, UpdateRules.rollbackCheck(rollingBack(), 905));
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateStateTest.java b/src/test/java/com/swag617/spaper/ops/UpdateStateTest.java
+index 2f7cb3dc796f8de8713701168cd81845ea8ba6b5..25187ebebdd76e2579fa3f8a1cc1dfd172d05e7c 100644
+--- a/src/test/java/com/swag617/spaper/ops/UpdateStateTest.java
++++ b/src/test/java/com/swag617/spaper/ops/UpdateStateTest.java
+@@ -44,6 +44,15 @@ class UpdateStateTest {
+         assertEquals(3, back.rollbackTo());
+     }
+ 
++    @Test
++    void pluginJarsRoundTrip() throws IOException {
++        final UpdateState s = new UpdateState();
++        final Map<String, UpdateState.PluginFile> jars = Map.of("Foo", new UpdateState.PluginFile(this.dir.resolve("plugins").resolve("Foo 1.0.jar"), 1234L));
++        s.okJars(jars);
++        s.save(this.dir.resolve("state.properties"));
++        assertEquals(jars, UpdateState.load(this.dir.resolve("state.properties")).okJars());
++    }
++
+     @Test
+     void missingFileIsEmpty() {
+         final UpdateState s = UpdateState.load(this.dir.resolve("nope.properties"));

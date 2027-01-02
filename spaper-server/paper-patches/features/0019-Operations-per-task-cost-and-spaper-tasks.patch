@@ -34,7 +34,7 @@ index f699ce18ca044f813e194ef2786b7ea853ea86e7..8da2c1213cb529da10eb7b86f90e4735
      }
  
 diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
-index 7df9dafa56b7aed36c405e528de74e3a733871a2..7c1a5d140af0ad1b6f9f888c007fe5805cf17109 100644
+index 9b732f5a29de8a6901a0a4582dc561c4740e2d26..4f87de578b54c6bd2a55710cd213451e68ea74e8 100644
 --- a/src/main/java/com/swag617/spaper/SPaperOps.java
 +++ b/src/main/java/com/swag617/spaper/SPaperOps.java
 @@ -18,6 +18,10 @@ import com.swag617.spaper.ops.KnownIssuesGate;
@@ -47,8 +47,8 @@ index 7df9dafa56b7aed36c405e528de74e3a733871a2..7c1a5d140af0ad1b6f9f888c007fe580
 +import com.swag617.spaper.ops.TasksView;
  import com.swag617.spaper.ops.UpdateChoice;
  import com.swag617.spaper.ops.UpdateMessages;
- import com.swag617.spaper.ops.UpdateMode;
-@@ -53,6 +57,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
+ import com.swag617.spaper.ops.UpdateRules;
+@@ -54,6 +58,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
  import org.apache.logging.log4j.LogManager;
  import org.apache.logging.log4j.Logger;
  import org.bukkit.Bukkit;
@@ -56,7 +56,7 @@ index 7df9dafa56b7aed36c405e528de74e3a733871a2..7c1a5d140af0ad1b6f9f888c007fe580
  import org.bukkit.plugin.Plugin;
  import org.checkerframework.checker.nullness.qual.NonNull;
  import org.checkerframework.checker.nullness.qual.Nullable;
-@@ -141,6 +146,83 @@ public final class SPaperOps {
+@@ -142,6 +147,83 @@ public final class SPaperOps {
          }
      }
  
