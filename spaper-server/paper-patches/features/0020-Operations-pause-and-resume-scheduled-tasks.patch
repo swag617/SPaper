@@ -1,0 +1,488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:31:23 -0500
+Subject: [PATCH] Operations: pause and resume scheduled tasks
+
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperData.java b/src/main/java/com/swag617/spaper/SPaperData.java
+index e43a637e1b078b56d533fc3dad541e077397074a..669032ae06f0fa2a96f4eb8fcd64df2648a0116c 100644
+--- a/src/main/java/com/swag617/spaper/SPaperData.java
++++ b/src/main/java/com/swag617/spaper/SPaperData.java
+@@ -298,4 +298,9 @@ public final class SPaperData implements DataHost {
+     public java.util.List<com.swag617.spaper.diagnostics.PluginRef> plugins() {
+         return SPaperDiagnostics.pluginRefs();
+     }
++
++    @Override
++    public java.util.List<String> incidentTaskLines() {
++        return SPaperOps.incidentTaskLines();
++    }
+ }
+diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
+index 9f0ff80e55fc0172e651eefa9cc7f8bf9fb53d02..ca39c81414ccbde1a1c8afae9a52be6a14a65ec1 100644
+--- a/src/main/java/com/swag617/spaper/SPaperOps.java
++++ b/src/main/java/com/swag617/spaper/SPaperOps.java
+@@ -19,6 +19,7 @@ import com.swag617.spaper.ops.ReleaseClient;
+ import com.swag617.spaper.ops.SPaperRelease;
+ import com.swag617.spaper.ops.TaskCostTracker;
+ import com.swag617.spaper.ops.TaskKey;
++import com.swag617.spaper.ops.TaskPauses;
+ import com.swag617.spaper.ops.TaskWindow;
+ import com.swag617.spaper.ops.TasksView;
+ import com.swag617.spaper.ops.UpdateChoice;
+@@ -216,12 +217,73 @@ public final class SPaperOps {
+         }
+     }
+ 
++    private static final TaskPauses PAUSES = new TaskPauses();
++    private static final java.time.format.DateTimeFormatter PAUSED_SINCE = java.time.format.DateTimeFormatter.ofPattern("HH:mm");
++
+     /** {@code /spaper tasks [1m|15m]}. Main thread. */
+     public static List<String> tasksLines(final TaskWindow window) {
+-        return TasksView.render(window, TASKS.topSync(window, 10), TASKS.topAsync(window, 5, System.nanoTime()), List.of(),
++        final java.util.Set<Integer> live = new java.util.HashSet<>();
++        for (final org.bukkit.scheduler.BukkitTask task : Bukkit.getScheduler().getPendingTasks()) {
++            live.add(task.getTaskId());
++        }
++        PAUSES.retainOnly(live);
++        final List<String> paused = new ArrayList<>();
++        for (final TaskPauses.Paused p : PAUSES.list()) {
++            paused.add("#" + p.id() + " " + p.key().plugin() + " " + com.swag617.spaper.ops.TaskNames.display(p.key().taskClass()) + ", since "
++                + PAUSED_SINCE.format(java.time.Instant.ofEpochMilli(p.sinceMillis()).atZone(ZoneId.systemDefault())) + " by " + p.by());
++        }
++        return TasksView.render(window, TASKS.topSync(window, 10), TASKS.topAsync(window, 5, System.nanoTime()), paused,
+             SPaperConfig.dataPluginCostEnabled);
+     }
+ 
++    /** {@code /spaper tasks pause <id>}. Main thread. */
++    public static List<String> pauseTask(final int id, final String by) {
++        final @Nullable CraftTask task = pendingTask(id);
++        final Optional<String> refusal = TaskPauses.refusal(id, task != null, task == null ? 0L : task.spaperPeriod(), task != null && task.spaperPaused);
++        if (refusal.isPresent() || task == null) {
++            return List.of(refusal.orElse("No scheduled task #" + id + "."));
++        }
++        task.spaperPaused = true;
++        PAUSES.pause(id, key(task), by, System.currentTimeMillis());
++        final String message = TaskPauses.pausedMessage(new TaskPauses.Paused(id, key(task), by, System.currentTimeMillis()));
++        LOG.info(message);
++        if (Bukkit.getScheduler().isCurrentlyRunning(id)) {
++            return List.of(message, "It's running right now; that run finishes, and the runs after it are skipped.");
++        }
++        return List.of(message);
++    }
++
++    /** {@code /spaper tasks resume <id>}. Main thread. */
++    public static List<String> resumeTask(final int id, final String by) {
++        PAUSES.resume(id);
++        final @Nullable CraftTask task = pendingTask(id);
++        if (task == null) {
++            return List.of("No scheduled task #" + id + ".");
++        }
++        if (!task.spaperPaused) {
++            return List.of("Task #" + id + " isn't paused.");
++        }
++        task.spaperPaused = false;
++        final String message = "Task #" + id + " (" + key(task).plugin() + ", " + com.swag617.spaper.ops.TaskNames.display(key(task).taskClass())
++            + ") resumed by " + by + ".";
++        LOG.info(message);
++        return List.of(message);
++    }
++
++    private static @Nullable CraftTask pendingTask(final int id) {
++        for (final org.bukkit.scheduler.BukkitTask task : Bukkit.getScheduler().getPendingTasks()) {
++            if (task.getTaskId() == id && task instanceof final CraftTask craft) {
++                return craft;
++            }
++        }
++        return null;
++    }
++
++    /** For incident reports; any thread. */
++    public static List<String> incidentTaskLines() {
++        return TasksView.incidentLines(TASKS.lastMinuteTop(3));
++    }
++
+     /** Paper's own update check and its papermc.io messages are replaced by SPaper's. */
+     public static boolean replacesPaperUpdateCheck() {
+         return true;
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index cb769e2223918387152f95c00a72554f23a979cc..5db2ce9f46fa6a9cf41edff10962edf2f25138a2 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -541,15 +541,35 @@ public final class SPaperCommand extends Command {
+         return true;
+     }
+ 
+-    private static final List<String> TASKS_SUBCOMMANDS = List.of("1m", "15m");
++    private static final List<String> TASKS_SUBCOMMANDS = List.of("1m", "15m", "pause", "resume");
+ 
+     /** {@code /spaper tasks [1m|15m]}: costliest scheduled tasks. Main thread. */
+     private boolean executeTasks(final CommandSender sender, final String[] args) {
++        if (args.length >= 2 && (args[1].equalsIgnoreCase("pause") || args[1].equalsIgnoreCase("resume"))) {
++            final boolean pause = args[1].equalsIgnoreCase("pause");
++            final int id;
++            try {
++                id = args.length == 3 ? Integer.parseInt(args[2].startsWith("#") ? args[2].substring(1) : args[2]) : -1;
++            } catch (final NumberFormatException e) {
++                sender.sendMessage(text("Usage: /spaper tasks " + (pause ? "pause" : "resume") + " <id>", RED));
++                return true;
++            }
++            if (id < 0) {
++                sender.sendMessage(text("Usage: /spaper tasks " + (pause ? "pause" : "resume") + " <id>", RED));
++                return true;
++            }
++            final List<String> lines = pause ? com.swag617.spaper.SPaperOps.pauseTask(id, sender.getName())
++                : com.swag617.spaper.SPaperOps.resumeTask(id, sender.getName());
++            for (final String line : lines) {
++                sender.sendMessage(text(line, GRAY));
++            }
++            return true;
++        }
+         final java.util.Optional<com.swag617.spaper.ops.TaskWindow> window = args.length == 1
+             ? java.util.Optional.of(com.swag617.spaper.ops.TaskWindow.FIFTEEN_MINUTES)
+             : args.length == 2 ? com.swag617.spaper.ops.TaskWindow.parse(args[1]) : java.util.Optional.empty();
+         if (window.isEmpty()) {
+-            sender.sendMessage(text("Usage: /spaper tasks [1m|15m]", RED));
++            sender.sendMessage(text("Usage: /spaper tasks [1m|15m] | pause <id> | resume <id>", RED));
+             return true;
+         }
+         final List<String> lines = com.swag617.spaper.SPaperOps.tasksLines(window.get());
+diff --git a/src/main/java/com/swag617/spaper/data/Data.java b/src/main/java/com/swag617/spaper/data/Data.java
+index 819d0db43af5484d64d3871d37f84bd6e9755af1..416c315cb7917143142617144f70c2ac366fd075 100644
+--- a/src/main/java/com/swag617/spaper/data/Data.java
++++ b/src/main/java/com/swag617/spaper/data/Data.java
+@@ -604,6 +604,7 @@ public final class Data {
+         this.addProfile(report, closed.openedMillis(), closed.closedMillis());
+         this.addIoSection(report, closed.openedMillis(), closed.closedMillis());
+         this.addHotspots(report, spots);
++        this.addTaskSection(report);
+         this.addRecentChanges(report, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+@@ -625,6 +626,7 @@ public final class Data {
+             .health(this.minutesBetween(openedMillis - 15L * 60_000L, nowMillis))
+             .errorsUnavailable("Not available until the server recovers.");
+         this.addProfile(report, openedMillis, nowMillis);
++        this.addTaskSection(report);
+         this.incidents.write(report);
+         this.capRecordings();
+         this.host.log("[SPaper] Preliminary freeze report: spaper-data/incidents/" + id + "/report.txt");
+@@ -670,6 +672,7 @@ public final class Data {
+         this.addProfile(report, closed.openedMillis() - 60_000L, closed.closedMillis());
+         this.addIoSection(report, closed.openedMillis() - 60_000L, closed.closedMillis());
+         this.addHotspots(report, this.hotspotsSince(closed.openedMillis() - 60_000L));
++        this.addTaskSection(report);
+         this.addRecentChanges(report, closed.closedMillis());
+         this.incidents.write(report);
+         this.capRecordings();
+@@ -803,6 +806,18 @@ public final class Data {
+         this.host.log(ChangesView.consoleLine(newest, this.zone));
+     }
+ 
++    /** Stage 4: the costliest scheduled tasks in the last completed minute, with the pause command for repeating ones. */
++    private void addTaskSection(final IncidentReport report) {
++        try {
++            final List<String> lines = this.host.incidentTaskLines();
++            if (!lines.isEmpty()) {
++                report.addSection("Scheduled tasks (costliest in the last minute)", lines);
++            }
++        } catch (final RuntimeException e) {
++            // never lose the report over this section
++        }
++    }
++
+     private void addRecentChanges(final IncidentReport report, final long atMillis) {
+         if (!this.host.changeTrackingEnabled()) {
+             return;
+diff --git a/src/main/java/com/swag617/spaper/data/DataHost.java b/src/main/java/com/swag617/spaper/data/DataHost.java
+index bef1a7d4cab24fa7b4b8965f25a4e41da1b3ad0e..7c214e4eef3ac2762f9dbfd062169c3e0bc69d77 100644
+--- a/src/main/java/com/swag617/spaper/data/DataHost.java
++++ b/src/main/java/com/swag617/spaper/data/DataHost.java
+@@ -72,6 +72,11 @@ public interface DataHost {
+     /** Installed plugins, for blaming a crash's stack trace (Stage 1's plugin list). */
+     java.util.List<com.swag617.spaper.diagnostics.PluginRef> plugins();
+ 
++    /** Lines for an incident report's "Scheduled tasks (costliest in the last minute)" section; any thread. */
++    default java.util.List<String> incidentTaskLines() {
++        return java.util.List.of();
++    }
++
+     record HealthSample(double tps, int players, int chunks, int entities) {
+     }
+ }
+diff --git a/src/main/java/com/swag617/spaper/ops/TaskPauses.java b/src/main/java/com/swag617/spaper/ops/TaskPauses.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dea37e86e4d788fde0d51a4f744b0bc9bfa035ca
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/TaskPauses.java
+@@ -0,0 +1,63 @@
++package com.swag617.spaper.ops;
++
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Set;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * Which scheduled tasks an admin has paused, in pause order. Bookkeeping only: the scheduler
++ * reads the task's own paused flag, not this. In memory, so every pause ends at restart.
++ * Methods are synchronized so a command, a report or the console may call them from any thread.
++ */
++@DefaultQualifier(NonNull.class)
++public final class TaskPauses {
++    public record Paused(int id, TaskKey key, String by, long sinceMillis) {
++    }
++
++    private final Map<Integer, Paused> paused = new LinkedHashMap<>();
++
++    /** Why {@code /spaper tasks pause <id>} can't pause this task, or empty when it can. */
++    public static Optional<String> refusal(final int id, final boolean found, final long period, final boolean alreadyPaused) {
++        if (!found) {
++            return Optional.of("No scheduled task #" + id + ".");
++        }
++        if (period <= 0L) {
++            return Optional.of("Task #" + id + " runs only once; pausing it would cancel it, so it can't be paused.");
++        }
++        if (alreadyPaused) {
++            return Optional.of("Task #" + id + " is already paused.");
++        }
++        return Optional.empty();
++    }
++
++    /** The INFO line logged when a task is paused. */
++    public static String pausedMessage(final Paused p) {
++        return "Task #" + p.id() + " (" + p.key().plugin() + ", " + TaskNames.display(p.key().taskClass()) + ") paused by " + p.by()
++            + ". It stays scheduled; its runs are skipped until /spaper tasks resume " + p.id() + " or a restart.";
++    }
++
++    /** Remembers a pause. Pausing a task that is already paused keeps the first pause. */
++    public synchronized void pause(final int id, final TaskKey key, final String by, final long nowMillis) {
++        this.paused.putIfAbsent(id, new Paused(id, key, by, nowMillis));
++    }
++
++    /** Forgets a pause; empty when the task wasn't paused (or was cancelled and pruned). */
++    public synchronized Optional<Paused> resume(final int id) {
++        final @Nullable Paused p = this.paused.remove(id);
++        return Optional.ofNullable(p);
++    }
++
++    public synchronized List<Paused> list() {
++        return List.copyOf(this.paused.values());
++    }
++
++    /** Drops pauses of tasks that are no longer scheduled (a plugin cancelled them, or they finished). */
++    public synchronized void retainOnly(final Set<Integer> liveIds) {
++        this.paused.keySet().retainAll(liveIds);
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/TasksView.java b/src/main/java/com/swag617/spaper/ops/TasksView.java
+index adb00a9b535699b477beadceba3d767afd42d62e..fbad2a2d16c3bd349dc1c80f0fae974e95843eec 100644
+--- a/src/main/java/com/swag617/spaper/ops/TasksView.java
++++ b/src/main/java/com/swag617/spaper/ops/TasksView.java
+@@ -6,11 +6,12 @@ import java.util.Locale;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+ import org.checkerframework.framework.qual.DefaultQualifier;
+ 
+-/** Renders {@code /spaper tasks}. */
++/** Renders {@code /spaper tasks} and the scheduled-task lines of incident reports. */
+ @DefaultQualifier(NonNull.class)
+ public final class TasksView {
+     public static final String TIMING_OFF = "Task timing is off (data.plugin-cost.enabled in spaper.yml).";
+     public static final String HOW_TO_PAUSE = "To pause one: /spaper tasks pause <id>";
++    private static final int INCIDENT_LINES = 3;
+     private static final int EXTRA_IDS_SHOWN = 3;
+ 
+     private TasksView() {
+@@ -60,6 +61,25 @@ public final class TasksView {
+         return out;
+     }
+ 
++    /** Up to three lines for the incident report section "Scheduled tasks (costliest in the last minute)". */
++    public static List<String> incidentLines(final List<SyncLine> lines) {
++        final List<String> out = new ArrayList<>(INCIDENT_LINES);
++        for (final SyncLine line : lines.subList(0, Math.min(INCIDENT_LINES, lines.size()))) {
++            final String name = TaskNames.display(line.key().taskClass());
++            final String cost = cost(line.msPerTick(), "tick");
++            final List<Integer> ids = line.repeatingIds();
++            if (ids.isEmpty()) {
++                out.add(" " + line.key().plugin() + " one-shot (" + name + "): " + cost + ", " + count(line.runs(), "run")
++                    + (line.errors() > 0L ? ", " + count(line.errors(), "error") : "") + ", can't be paused");
++            } else {
++                out.add(" " + line.key().plugin() + " " + name + (ids.size() > 1 ? " (" + ids.size() + " tasks)" : "") + ": " + cost
++                    + ", " + every(line.period()) + ", " + count(line.errors(), "error")
++                    + ". To pause " + (ids.size() > 1 ? "one" : "it") + ": /spaper tasks pause " + ids.get(0));
++            }
++        }
++        return out;
++    }
++
+     private static Row row(final TaskKey key, final List<Integer> ids, final long period, final String cost, final long runs,
+                            final long errors, final long runningForNanos) {
+         final boolean repeating = period > 0L;
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftAsyncScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftAsyncScheduler.java
+index 27562fd66ae9d091837cab74057706c8a6b6521c..f238bcdc214a1be0157abaa748ef3f6a875d7150 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftAsyncScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftAsyncScheduler.java
+@@ -92,6 +92,9 @@ public class CraftAsyncScheduler extends CraftScheduler {
+ 
+     private boolean executeTask(CraftTask task) {
+         if (isValid(task)) {
++            if (task.spaperPaused) {
++                return true; // SPaper - operations: paused by /spaper tasks pause; skip this run, keep the schedule
++            }
+             this.runners.put(task.getTaskId(), task);
+             this.executor.execute(new ServerSchedulerReportingWrapper(task));
+             return true;
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index 86d3fcdcb5dca7669240cf81643e0a368fd11db5..ec4066331056bd814720e42ac04640d863ccb5f4 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -469,7 +469,9 @@ public class CraftScheduler implements BukkitScheduler {
+                 this.parsePending();
+                 continue;
+             }
+-            if (task.isSync()) {
++            if (task.isSync() && task.spaperPaused) {
++                // SPaper - operations: paused by /spaper tasks pause; skip this run, keep the schedule
++            } else if (task.isSync()) {
+                 this.currentTask = task;
+                 try {
+                     // SPaper start - data: per-plugin tick cost (sync tasks, self time)
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
+index e4dca4049b35689cbab13e151da632585c74fdbd..ff5028cd9121a3826e06d6fe39866f56c2a23990 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
+@@ -116,6 +116,8 @@ public class CraftTask implements BukkitTask, Runnable { // Spigot
+     // SPaper start - operations: per-task cost
+     /** Set on first timed run; (plugin, task class) never changes for a task. */
+     public com.swag617.spaper.ops.TaskKey spaperKey;
++    /** Paused by /spaper tasks pause: stays scheduled, its runs are skipped. In memory only. */
++    public volatile boolean spaperPaused;
+ 
+     public String spaperTaskClass() {
+         final Class<?> taskClass = this.getTaskClass();
+diff --git a/src/test/java/com/swag617/spaper/ops/TaskPausesTest.java b/src/test/java/com/swag617/spaper/ops/TaskPausesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ade3405a587b6019b2e827eef9f1c680a86d1cb5
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/TaskPausesTest.java
+@@ -0,0 +1,76 @@
++package com.swag617.spaper.ops;
++
++import java.util.List;
++import java.util.Optional;
++import java.util.Set;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class TaskPausesTest {
++    private static final TaskKey KEY = new TaskKey("ExamplePlugin", "com.example.ExampleTask");
++
++    private final TaskPauses pauses = new TaskPauses();
++
++    private List<Integer> ids() {
++        return this.pauses.list().stream().map(TaskPauses.Paused::id).toList();
++    }
++
++    @Test
++    void pauseThenResume() {
++        this.pauses.pause(812, KEY, "luke", 1_000L);
++        final TaskPauses.Paused paused = new TaskPauses.Paused(812, KEY, "luke", 1_000L);
++        assertEquals(List.of(paused), this.pauses.list());
++        assertEquals(Optional.of(paused), this.pauses.resume(812));
++        assertTrue(this.pauses.list().isEmpty());
++        assertEquals(Optional.empty(), this.pauses.resume(812));
++    }
++
++    @Test
++    void refusals() {
++        assertEquals("No scheduled task #42.", TaskPauses.refusal(42, false, 20L, false).orElseThrow());
++        assertEquals("Task #42 runs only once; pausing it would cancel it, so it can't be paused.", TaskPauses.refusal(42, true, 0L, false).orElseThrow());
++        assertEquals("Task #42 runs only once; pausing it would cancel it, so it can't be paused.", TaskPauses.refusal(42, true, -1L, false).orElseThrow());
++        assertEquals("Task #42 is already paused.", TaskPauses.refusal(42, true, 20L, true).orElseThrow());
++        assertEquals(Optional.empty(), TaskPauses.refusal(42, true, 20L, false));
++    }
++
++    @Test
++    void pausedMessageText() {
++        assertEquals("Task #812 (ExamplePlugin, ExampleTask) paused by luke. It stays scheduled; its runs are skipped until /spaper tasks resume 812 or a restart.",
++            TaskPauses.pausedMessage(new TaskPauses.Paused(812, KEY, "luke", 0L)));
++    }
++
++    @Test
++    void cancelledTaskDropsFromList() {
++        this.pauses.pause(812, KEY, "luke", 1_000L);
++        this.pauses.retainOnly(Set.of());
++        assertTrue(this.pauses.list().isEmpty());
++        assertEquals(Optional.empty(), assertDoesNotThrow(() -> this.pauses.resume(812)));
++    }
++
++    @Test
++    void retainOnlyKeepsLiveIds() {
++        this.pauses.pause(1, KEY, "luke", 1L);
++        this.pauses.pause(2, KEY, "luke", 2L);
++        this.pauses.pause(3, KEY, "luke", 3L);
++        this.pauses.retainOnly(Set.of(2, 99));
++        assertEquals(List.of(2), ids());
++    }
++
++    @Test
++    void listInPauseOrder() {
++        this.pauses.pause(9, KEY, "luke", 1L);
++        this.pauses.pause(3, KEY, "CONSOLE", 2L);
++        assertEquals(List.of(9, 3), ids());
++    }
++
++    @Test
++    void pausingAgainKeepsTheFirstPause() {
++        this.pauses.pause(9, KEY, "luke", 1L);
++        this.pauses.pause(9, KEY, "someone", 2L);
++        assertEquals(List.of(new TaskPauses.Paused(9, KEY, "luke", 1L)), this.pauses.list());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/TasksViewTest.java b/src/test/java/com/swag617/spaper/ops/TasksViewTest.java
+index 5f50b8a0948f88d0038bc5192987ffbee2cf9210..0cafd89e65c962271bae72fc9d36d24a45a3b065 100644
+--- a/src/test/java/com/swag617/spaper/ops/TasksViewTest.java
++++ b/src/test/java/com/swag617/spaper/ops/TasksViewTest.java
+@@ -128,10 +128,34 @@ class TasksViewTest {
+         assertTrue(line.contains("1,235 ms/tick"), line);
+     }
+ 
++    @Test
++    void incidentLinesIncludePauseCommand() {
++        final List<String> lines = TasksView.incidentLines(List.of(
++            new SyncLine(EXAMPLE, List.of(812), 1L, 3.21, 1_200L, 0L),
++            oneShot(1_204L, 0L),
++            new SyncLine(OTHER, List.of(77, 78), 20L, 0.40, 120L, 2L),
++            every(4, 1L),
++            every(5, 1L)));
++        assertEquals(3, lines.size());
++        assertTrue(lines.get(0).endsWith("/spaper tasks pause 812"), lines.get(0));
++        assertTrue(lines.get(0).contains("ExamplePlugin ExampleTask"), lines.get(0));
++        assertTrue(lines.get(0).contains("3.21 ms/tick"), lines.get(0));
++        assertFalse(lines.get(1).contains("/spaper tasks pause"), lines.get(1));
++        assertTrue(lines.get(1).contains("can't be paused"), lines.get(1));
++        assertTrue(lines.get(2).endsWith("/spaper tasks pause 77"), lines.get(2));
++        assertEquals(List.of(
++                " ExamplePlugin ExampleTask: 3.21 ms/tick, every tick, 0 errors. To pause it: /spaper tasks pause 812",
++                " ThirdPlugin one-shot (Refresh): 0.10 ms/tick, 1,204 runs, can't be paused",
++                " OtherPlugin lambda in Other (2 tasks): 0.40 ms/tick, every 20 ticks, 2 errors. To pause one: /spaper tasks pause 77"),
++            lines);
++        assertEquals(List.of(), TasksView.incidentLines(List.of()));
++    }
++
+     @Test
+     void noDashesInCopy() {
+         final List<String> all = new ArrayList<>(render(List.of(every(1, 1L), oneShot(3L, 1L)), List.of(save(HOURS_3))));
+         all.addAll(TasksView.render(TaskWindow.ONE_MINUTE, List.of(), List.of(), List.of(), false));
++        all.addAll(TasksView.incidentLines(List.of(every(1, 1L), oneShot(3L, 0L))));
+         for (final String line : all) {
+             assertFalse(line.contains("\u2014") || line.contains("\u2013"), line);
+         }
