@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:18:11 -0500
+Subject: [PATCH] Operations: roll back on new failures config
+
+
+diff --git a/com/swag617/spaper/SPaperConfig.java b/com/swag617/spaper/SPaperConfig.java
+index 15c4ca9004614a727a17f9c88eb26d195f4514ad..00a5adecb34357ba11207966e4c21ece532bae43 100644
+--- a/com/swag617/spaper/SPaperConfig.java
++++ b/com/swag617/spaper/SPaperConfig.java
+@@ -268,6 +268,20 @@ public final class SPaperConfig {
+         operationsAutoUpdateMode = mode;
+     }
+ 
++    // Operations: after a staged build starts, put the previous build back if a plugin that came up before fails to enable.
++    public static boolean operationsRollBackOnNewFailures = true;
++
++    private static void operationsRollBack() {
++        final String path = "operations.auto-update.roll-back-on-new-failures";
++        final boolean fresh = !config.contains(path);
++        operationsRollBackOnNewFailures = getBoolean(path, true);
++        if (fresh) {
++            config.setComments(path, java.util.List.of(
++                "After a restart onto a new build, put the previous build back if a plugin that worked",
++                "before fails to enable."));
++        }
++    }
++
+     private static String getString(String key, String defaultValue) {
+         if (!config.contains(key)) {
+             config.set(key, defaultValue);

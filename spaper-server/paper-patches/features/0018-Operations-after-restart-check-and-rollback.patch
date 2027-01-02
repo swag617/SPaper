@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Luke <75346929+swag617@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:18:11 -0500
+Subject: [PATCH] Operations: after-restart check and rollback
+
+
+diff --git a/src/main/java/com/swag617/spaper/SPaperOps.java b/src/main/java/com/swag617/spaper/SPaperOps.java
+index 707052fafab77256dede810aa5a97263d1f6842e..7df9dafa56b7aed36c405e528de74e3a733871a2 100644
+--- a/src/main/java/com/swag617/spaper/SPaperOps.java
++++ b/src/main/java/com/swag617/spaper/SPaperOps.java
+@@ -11,6 +11,7 @@ import com.swag617.spaper.compat.TargetScanner;
+ import com.swag617.spaper.diagnostics.BootReport;
+ import com.swag617.spaper.diagnostics.Diagnostics;
+ import com.swag617.spaper.diagnostics.PluginRef;
++import com.swag617.spaper.ops.AfterRestart;
+ import com.swag617.spaper.ops.Downloader;
+ import com.swag617.spaper.ops.JarInstall;
+ import com.swag617.spaper.ops.KnownIssuesGate;
+@@ -85,6 +86,9 @@ public final class SPaperOps {
+     private static volatile @Nullable Path pendingSource;
+     private static volatile @Nullable Path pendingTarget;
+     private static volatile boolean hookRegistered;
++    private static volatile Map<String, String> failedAtBoot = Map.of();
++    private static volatile Map<String, String> versionsAtBoot = Map.of();
++    private static volatile @Nullable String afterRestartLine;
+ 
+     private SPaperOps() {
+     }
+@@ -97,6 +101,10 @@ public final class SPaperOps {
+                 jars.add(new PluginJar(plugin.getName(), plugin.getPluginMeta().getVersion(), CompatScanner.resolveJarFile(plugin)));
+             }
+             plugins = List.copyOf(jars);
++            final Map<String, String> versions = new HashMap<>();
++            for (final PluginJar jar : jars) {
++                versions.put(jar.name(), jar.version());
++            }
+             final @Nullable Diagnostics diagnostics = Diagnostics.current();
+             final @Nullable BootReport report = diagnostics == null ? null : diagnostics.lastReport();
+             if (report != null) {
+@@ -106,9 +114,16 @@ public final class SPaperOps {
+                 }
+                 okAtBoot = Map.copyOf(ok);
+                 okKnownAtBoot = true;
++                final Map<String, String> failed = new LinkedHashMap<>();
++                for (final BootReport.Line line : report.failed()) {
++                    failed.put(line.plugin().name(), line.reason());
++                    versions.put(line.plugin().name(), line.plugin().version());
++                }
++                failedAtBoot = Map.copyOf(failed);
+             }
+-            if (offReason().isPresent()) {
+-                return;
++            versionsAtBoot = Map.copyOf(versions);
++            if (build().isEmpty()) {
++                return; // development run: no updates, no rollback
+             }
+             final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
+                 final Thread t = new Thread(r, "SPaper Update");
+@@ -116,6 +131,10 @@ public final class SPaperOps {
+                 return t;
+             });
+             thread = executor;
++            executor.execute(SPaperOps::afterRestart);
++            if (offReason().isPresent()) {
++                return;
++            }
+             executor.scheduleWithFixedDelay(() -> check(false, false, line -> { }), FIRST_CHECK_SECONDS, CHECK_EVERY_HOURS * 3600L, TimeUnit.SECONDS);
+         } catch (final RuntimeException | LinkageError e) {
+             LOG.warn("Update checks failed to start", e);
+@@ -156,7 +175,7 @@ public final class SPaperOps {
+             stateLines(), COMMANDS, ZoneId.systemDefault());
+     }
+ 
+-    private static final List<String> COMMANDS = List.of("/spaper update check", "/spaper update download", "/spaper update cancel");
++    private static final List<String> COMMANDS = List.of("/spaper update check", "/spaper update download", "/spaper update cancel", "/spaper update rollback");
+ 
+     private static List<String> stateLines() {
+         final List<String> out = new ArrayList<>();
+@@ -177,12 +196,16 @@ public final class SPaperOps {
+         if (hold != null) {
+             out.add(hold);
+         }
++        final @Nullable String after = afterRestartLine;
++        if (after != null) {
++            out.add(after);
++        }
+         return out;
+     }
+ 
+     /** {@code /spaper update download}: check now and get the newest build ready for the next restart, in notify mode too. */
+     public static void download(final Consumer<String> reply) {
+-        final @Nullable ScheduledExecutorService executor = runner(reply);
++        final @Nullable ScheduledExecutorService executor = runner(reply, true);
+         if (executor == null) {
+             return;
+         }
+@@ -203,7 +226,7 @@ public final class SPaperOps {
+ 
+     /** {@code /spaper update cancel}: keep the build that is running now; undo whatever was set up for the next restart. */
+     public static void cancel(final Consumer<String> reply) {
+-        final @Nullable ScheduledExecutorService executor = runner(reply);
++        final @Nullable ScheduledExecutorService executor = runner(reply, false);
+         if (executor == null) {
+             return;
+         }
+@@ -237,6 +260,187 @@ public final class SPaperOps {
+         });
+     }
+ 
++    /** First boot after a build was staged (or rolled back): report, and roll back on new failures. Update thread. */
++    private static void afterRestart() {
++        try {
++            if (!Files.isRegularFile(stateFile())) {
++                return;
++            }
++            final UpdateState state = UpdateState.load(stateFile());
++            final int running = build().orElse(0);
++            final @Nullable String applied = readApplyResult();
++            if (state.rollbackTo() != 0) {
++                if (running == state.rollbackTo()) {
++                    final @Nullable String reason = state.held().entrySet().stream().filter(e -> e.getKey() > running)
++                        .max(Map.Entry.comparingByKey()).map(Map.Entry::getValue).orElse(null);
++                    say(line -> afterRestartLine = "After restart: " + line, "SPaper build " + running + " is running again after the rollback"
++                        + (reason == null ? "." : "; the newer build is held (" + reason + ").")
++                        + " /spaper update download installs the newest build anyway.");
++                    state.rollbackTo(0);
++                    state.stagedBuild(0);
++                    state.save(stateFile());
++                } else {
++                    final String line = "The rollback to SPaper build " + state.rollbackTo() + " didn't happen; build " + running + " is still running"
++                        + notAppliedReason(state, applied, state.previousFile()) + ". It stays staged for the next restart.";
++                    LOG.warn(line);
++                    afterRestartLine = "After restart: " + line;
++                }
++                return;
++            }
++            AfterRestart.Outcome outcome = AfterRestart.evaluate(state, running, okKnownAtBoot ? okAtBoot : null, okKnownAtBoot ? failedAtBoot : null, versionsAtBoot);
++            switch (outcome.kind()) {
++                case NOTHING_STAGED -> {
++                    if (state.stagedBuild() != 0) {
++                        state.stagedBuild(0);
++                        state.save(stateFile());
++                    }
++                }
++                case NOT_APPLIED -> {
++                    if (state.method() == JarInstall.Method.MANUAL) {
++                        outcome = new AfterRestart.Outcome(outcome.kind(), List.of(), "copy " + state.stagedFile() + " over your server jar to install it");
++                    } else if (state.method() == JarInstall.Method.AT_SHUTDOWN) {
++                        outcome = new AfterRestart.Outcome(outcome.kind(), List.of(), notAppliedReason(state, applied, state.stagedFile()).substring(2));
++                    }
++                    final List<String> lines = UpdateMessages.afterRestart(outcome, running, state.stagedBuild(), false);
++                    lines.forEach(LOG::warn);
++                    afterRestartLine = "After restart: " + lines.get(0);
++                }
++                case APPLIED_OK, NOT_COMPARED -> {
++                    final List<String> lines = UpdateMessages.afterRestart(outcome, state.fromBuild(), running, false);
++                    lines.forEach(LOG::info);
++                    afterRestartLine = "After restart: " + lines.get(0);
++                    state.stagedBuild(0);
++                    state.save(stateFile());
++                }
++                case APPLIED_NEW_FAILURES -> {
++                    boolean rolledBack = false;
++                    @Nullable String why = null;
++                    if (SPaperConfig.operationsRollBackOnNewFailures) {
++                        why = installPrevious(state);
++                        rolledBack = why == null;
++                    }
++                    final List<String> lines = UpdateMessages.afterRestart(outcome, state.fromBuild(), running, rolledBack);
++                    LOG.warn(String.join(System.lineSeparator(), lines));
++                    if (why != null) {
++                        LOG.warn("Couldn't put build " + state.fromBuild() + " back: " + why + ".");
++                    }
++                    afterRestartLine = "After restart: " + lines.get(0);
++                    state.stagedBuild(0);
++                    if (rolledBack) {
++                        final Map<Integer, String> held = new HashMap<>(state.held());
++                        held.put(running, outcome.newFailures().get(0));
++                        state.held(held);
++                        state.rollbackTo(state.fromBuild());
++                    }
++                    state.save(stateFile());
++                }
++            }
++        } catch (final IOException | RuntimeException e) {
++            LOG.warn("The after-update check failed", e);
++        }
++    }
++
++    /** {@code /spaper update rollback}: stage the kept previous build for the next restart and hold the running one. */
++    public static void rollback(final Consumer<String> reply) {
++        final @Nullable ScheduledExecutorService executor = runner(reply, false);
++        if (executor == null) {
++            return;
++        }
++        executor.execute(() -> {
++            try {
++                final UpdateState state = UpdateState.load(stateFile());
++                final int running = build().orElse(0);
++                if (state.rollbackTo() != 0 && state.rollbackTo() != running) {
++                    reply.accept("A rollback to build " + state.rollbackTo() + " is already waiting for the next restart. /spaper update cancel undoes it.");
++                    return;
++                }
++                if (state.previousFile() == null || !Files.isRegularFile(state.previousFile()) || state.fromBuild() == 0) {
++                    reply.accept("No previous SPaper jar is kept, so there's nothing to roll back to.");
++                    return;
++                }
++                if (state.fromBuild() == running) {
++                    reply.accept("The kept jar is build " + running + ", the one running now, so there's nothing to roll back to.");
++                    return;
++                }
++                final @Nullable String why = installPrevious(state);
++                if (why != null) {
++                    say(reply, "Couldn't roll back: " + why + ".");
++                    return;
++                }
++                final Map<Integer, String> held = new HashMap<>(state.held());
++                held.put(running, "rolled back by hand");
++                state.held(held);
++                state.rollbackTo(state.fromBuild());
++                state.save(stateFile());
++                say(reply, "Build " + state.fromBuild() + " returns at the next restart, and build " + running
++                    + " is held. /spaper update cancel undoes this.");
++            } catch (final IOException | RuntimeException e) {
++                say(reply, "Couldn't roll back: " + e.getMessage());
++            }
++        });
++    }
++
++    /** Stages {@code previousFile} under the launched name. Returns null on success, else why it couldn't. */
++    private static @Nullable String installPrevious(final UpdateState state) throws IOException {
++        final @Nullable Path previous = state.previousFile();
++        if (previous == null || !Files.isRegularFile(previous)) {
++            return "no previous jar is kept in spaper-data/updates/previous";
++        }
++        final Optional<Path> launch = currentLaunchJar().or(() -> Optional.ofNullable(state.launchJar()).filter(Files::isRegularFile));
++        final JarInstall.Method method = JarInstall.plan(launch, JarInstall.isWindows());
++        switch (method) {
++            case NOW -> JarInstall.installNow(previous, launch.orElseThrow());
++            case AT_SHUTDOWN -> armShutdownInstall(previous, launch.orElseThrow());
++            case MANUAL -> {
++                return "SPaper couldn't tell which jar the server was started from; copy " + previous + " over your server jar by hand";
++            }
++        }
++        state.method(method);
++        state.launchJar(launch.orElseThrow());
++        return null;
++    }
++
++    /**
++     * Why a Windows install that was set up for the restart didn't take, starting with {@code ", "} or {@code ": "};
++     * re-arms it for the next shutdown. {@code jar} is the jar that should have been installed.
++     */
++    private static String notAppliedReason(final UpdateState state, final @Nullable String applied, final @Nullable Path jar) throws IOException {
++        if (state.method() != JarInstall.Method.AT_SHUTDOWN) {
++            return "";
++        }
++        final Optional<Path> launch = currentLaunchJar().or(() -> Optional.ofNullable(state.launchJar()).filter(Files::isRegularFile));
++        if (jar != null && Files.isRegularFile(jar) && launch.isPresent()) {
++            armShutdownInstall(jar, launch.get());
++        }
++        if (applied == null) {
++            return ": the server stopped before SPaper's installer could run (it runs when the server shuts down normally)";
++        }
++        if (applied.equals("ok")) {
++            return ": the launched jar was replaced but the server started from another file";
++        }
++        return ": the installer reported: " + applied;
++    }
++
++    private static Optional<Path> currentLaunchJar() {
++        return Optional.ofNullable(StaleJarCheck.launchJarFrom(System.getProperty("sun.java.command"), Path.of("").toAbsolutePath()))
++            .filter(Files::isRegularFile);
++    }
++
++    /** Reads and deletes {@code apply-result.txt} (written by the Windows install helper). */
++    private static @Nullable String readApplyResult() {
++        final Path file = updatesDir().resolve("apply-result.txt");
++        try {
++            if (!Files.isRegularFile(file)) {
++                return null;
++            }
++            final String text = Files.readString(file).trim();
++            Files.deleteIfExists(file);
++            return text.isEmpty() ? null : text;
++        } catch (final IOException e) {
++            return null;
++        }
++    }
++
+     /** Puts the running build's jar back under the launched name (or disarms the pending Windows install). */
+     private static void putBack(final UpdateState state, final @Nullable Path runningJar) throws IOException {
+         final @Nullable Path launch = state.launchJar();
+@@ -249,15 +453,18 @@ public final class SPaperOps {
+         }
+     }
+ 
+-    private static @Nullable ScheduledExecutorService runner(final Consumer<String> reply) {
+-        final Optional<String> off = offReason();
+-        if (off.isPresent()) {
+-            reply.accept("Update checks are off: " + off.get() + ".");
+-            return null;
++    private static @Nullable ScheduledExecutorService runner(final Consumer<String> reply, final boolean needsChecks) {
++        if (needsChecks) {
++            final Optional<String> off = offReason();
++            if (off.isPresent()) {
++                reply.accept("Update checks are off: " + off.get() + ".");
++                return null;
++            }
+         }
+         final @Nullable ScheduledExecutorService executor = thread;
+         if (executor == null) {
+-            reply.accept("Update checks haven't started yet; try again once startup is complete.");
++            reply.accept(build().isEmpty() ? "This is a development run with no build number, so SPaper doesn't manage its jar."
++                : "SPaper updates haven't started yet; try again once startup is complete.");
+         }
+         return executor;
+     }
+@@ -329,8 +536,7 @@ public final class SPaperOps {
+                 return;
+             }
+             lastHold = null;
+-            final Optional<Path> launch = Optional.ofNullable(StaleJarCheck.launchJarFrom(System.getProperty("sun.java.command"), Path.of("").toAbsolutePath()))
+-                .filter(Files::isRegularFile);
++            final Optional<Path> launch = currentLaunchJar();
+             final JarInstall.Method method = JarInstall.plan(launch, JarInstall.isWindows());
+             @Nullable Path previous = null;
+             if (launch.isPresent()) {
+diff --git a/src/main/java/com/swag617/spaper/command/SPaperCommand.java b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+index 161be5aff7e00b1eef42b1d611f7ea7cb0506d73..540425c803ed1ffd12c01c2e455ee25b66adfce0 100644
+--- a/src/main/java/com/swag617/spaper/command/SPaperCommand.java
++++ b/src/main/java/com/swag617/spaper/command/SPaperCommand.java
+@@ -487,7 +487,7 @@ public final class SPaperCommand extends Command {
+      * {@code compatcheck --target}: plugin names, versions and jar files are captured on the calling
+      * thread; reading jars happens on a background thread, then the reply hops back to the main thread.
+      */
+-    private static final List<String> UPDATE_SUBCOMMANDS = List.of("check", "download", "cancel");
++    private static final List<String> UPDATE_SUBCOMMANDS = List.of("check", "download", "cancel", "rollback");
+ 
+     private boolean executeUpdate(final CommandSender sender, final String[] args) {
+         if (args.length == 1) {
+@@ -515,6 +515,10 @@ public final class SPaperCommand extends Command {
+             com.swag617.spaper.SPaperOps.cancel(reply);
+             return true;
+         }
++        if (args.length == 2 && args[1].equalsIgnoreCase("rollback")) {
++            com.swag617.spaper.SPaperOps.rollback(reply);
++            return true;
++        }
+         sender.sendMessage(text("Usage: /spaper update [" + String.join("|", UPDATE_SUBCOMMANDS) + "]", RED));
+         return true;
+     }
+diff --git a/src/main/java/com/swag617/spaper/ops/AfterRestart.java b/src/main/java/com/swag617/spaper/ops/AfterRestart.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..67da131acb50158abea2ba32bb0fcbbf165ea657
+--- /dev/null
++++ b/src/main/java/com/swag617/spaper/ops/AfterRestart.java
+@@ -0,0 +1,59 @@
++package com.swag617.spaper.ops;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++import java.util.TreeMap;
++import org.checkerframework.checker.nullness.qual.NonNull;
++import org.checkerframework.checker.nullness.qual.Nullable;
++import org.checkerframework.framework.qual.DefaultQualifier;
++
++/**
++ * The first boot after a build was staged: did it start, and did every plugin that came up on the
++ * old build come up again? A "new failure" is a plugin that was OK before with the same version and
++ * failed to enable now. Plugins whose version changed, and degraded plugins, are not counted.
++ */
++@DefaultQualifier(NonNull.class)
++public final class AfterRestart {
++    public enum Kind { NOTHING_STAGED, APPLIED_OK, APPLIED_NEW_FAILURES, NOT_COMPARED, NOT_APPLIED }
++
++    /** {@code newFailures} entries are {@code "Name: reason"}, sorted by name. */
++    public record Outcome(Kind kind, List<String> newFailures, String detail) {
++    }
++
++    private AfterRestart() {
++    }
++
++    /**
++     * @param okNow     plugins the boot report lists as OK (name to version), or null when there is no boot report
++     * @param failedNow plugins the boot report lists as failed (name to reason), or null when there is no boot report
++     * @param versionsNow the version of every plugin present now, failed ones included
++     */
++    public static Outcome evaluate(final UpdateState state, final int runningBuild, final @Nullable Map<String, String> okNow,
++                                   final @Nullable Map<String, String> failedNow, final Map<String, String> versionsNow) {
++        if (state.stagedBuild() == 0) {
++            return new Outcome(Kind.NOTHING_STAGED, List.of(), "nothing was staged");
++        }
++        if (runningBuild != state.stagedBuild()) {
++            if (runningBuild == state.fromBuild()) {
++                return new Outcome(Kind.NOT_APPLIED, List.of(), "the launched jar was replaced but the server started from another file");
++            }
++            return new Outcome(Kind.NOTHING_STAGED, List.of(), "build " + runningBuild + " is running, which is neither the staged nor the previous build");
++        }
++        if (okNow == null || failedNow == null || !state.okKnown()) {
++            return new Outcome(Kind.NOT_COMPARED, List.of(), "there was no boot report to compare");
++        }
++        final List<String> fresh = new ArrayList<>();
++        for (final Map.Entry<String, String> failed : new TreeMap<>(failedNow).entrySet()) {
++            final @Nullable String before = state.okPlugins().get(failed.getKey());
++            if (before != null && Objects.equals(before, versionsNow.get(failed.getKey()))) {
++                fresh.add(failed.getKey() + ": " + failed.getValue());
++            }
++        }
++        if (fresh.isEmpty()) {
++            return new Outcome(Kind.APPLIED_OK, List.of(), "every plugin that came up before came up again");
++        }
++        return new Outcome(Kind.APPLIED_NEW_FAILURES, List.copyOf(fresh), fresh.size() + " plugin(s) that came up before failed to enable");
++    }
++}
+diff --git a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
+index bbe1ea199441e86d80509a4b241bf5ac38adaa21..655bd8039cd66a21dbce33c1fd28d15f854fd050 100644
+--- a/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
++++ b/src/main/java/com/swag617/spaper/ops/UpdateMessages.java
+@@ -60,4 +60,35 @@ public final class UpdateMessages {
+     public static String checkFailed(final String reason) {
+         return "Couldn't check for SPaper updates: " + reason + ". Trying again in 6 hours.";
+     }
++
++    /** What the first boot after staging says. {@code rolledBack}: the previous build was staged back. */
++    public static List<String> afterRestart(final AfterRestart.Outcome outcome, final int from, final int to, final boolean rolledBack) {
++        return switch (outcome.kind()) {
++            case NOTHING_STAGED -> List.of();
++            case APPLIED_OK -> List.of("SPaper build " + to + " is running. Every plugin that came up before came up again.");
++            case NOT_COMPARED -> List.of("SPaper build " + to + " is running. There was no boot report to compare against"
++                + " (diagnostics.boot-report.enabled in spaper.yml), so nothing was compared.");
++            case NOT_APPLIED -> List.of("SPaper build " + to + " is staged, but this server is still build " + from + ": "
++                + outcome.detail() + ". It stays staged for the next restart.");
++            case APPLIED_NEW_FAILURES -> {
++                final List<String> out = new ArrayList<>();
++                out.add("SPaper build " + to + " is running, but " + count(outcome.newFailures().size())
++                    + " that came up on build " + from + " failed to enable:");
++                for (final String failure : outcome.newFailures()) {
++                    out.add("  " + failure);
++                }
++                if (rolledBack) {
++                    out.add("Build " + from + " returns at the next restart, and build " + to + " is held."
++                        + " To keep build " + to + " instead: /spaper update cancel");
++                } else {
++                    out.add("Build " + to + " stays. To go back to build " + from + ": /spaper update rollback");
++                }
++                yield out;
++            }
++        };
++    }
++
++    private static String count(final int plugins) {
++        return plugins == 1 ? "1 plugin" : plugins + " plugins";
++    }
+ }
+diff --git a/src/test/java/com/swag617/spaper/ops/AfterRestartTest.java b/src/test/java/com/swag617/spaper/ops/AfterRestartTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5021a64131baa9b7bbfcd9ee061d77b6b45602e
+--- /dev/null
++++ b/src/test/java/com/swag617/spaper/ops/AfterRestartTest.java
+@@ -0,0 +1,89 @@
++package com.swag617.spaper.ops;
++
++import java.nio.file.Path;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class AfterRestartTest {
++    private static UpdateState staged(final Map<String, String> okBefore, final boolean okKnown) {
++        final UpdateState s = new UpdateState();
++        s.stagedBuild(4);
++        s.fromBuild(3);
++        s.stagedFile(Path.of("spaper-data/updates/download/b4.jar"));
++        s.previousFile(Path.of("spaper-data/updates/previous/spaper.jar"));
++        s.okPlugins(okBefore);
++        s.okKnown(okKnown);
++        return s;
++    }
++
++    @Test
++    void appliedOk() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0", "Bar", "2.0"), true), 4,
++            Map.of("Foo", "1.0", "Bar", "2.0"), Map.of(), Map.of("Foo", "1.0", "Bar", "2.0"));
++        assertEquals(AfterRestart.Kind.APPLIED_OK, o.kind());
++        assertEquals(List.of(), o.newFailures());
++    }
++
++    @Test
++    void newFailureCounted() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0", "Bar", "2.0"), true), 4,
++            Map.of("Bar", "2.0"), Map.of("Foo", "NullPointerException during enable"), Map.of("Foo", "1.0", "Bar", "2.0"));
++        assertEquals(AfterRestart.Kind.APPLIED_NEW_FAILURES, o.kind());
++        assertEquals(List.of("Foo: NullPointerException during enable"), o.newFailures());
++    }
++
++    @Test
++    void versionChangedNotCounted() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0"), true), 4,
++            Map.of(), Map.of("Foo", "NullPointerException during enable"), Map.of("Foo", "1.1"));
++        assertEquals(AfterRestart.Kind.APPLIED_OK, o.kind());
++    }
++
++    @Test
++    void failedBeforeNotCounted() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Bar", "2.0"), true), 4,
++            Map.of("Bar", "2.0"), Map.of("Foo", "missing dependency"), Map.of("Foo", "1.0", "Bar", "2.0"));
++        assertEquals(AfterRestart.Kind.APPLIED_OK, o.kind());
++    }
++
++    @Test
++    void degradedNotCounted() {
++        // A degraded plugin enabled, so it is neither OK-missing-and-failed nor failed: it's not in failedNow.
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0"), true), 4,
++            Map.of(), Map.of(), Map.of("Foo", "1.0"));
++        assertEquals(AfterRestart.Kind.APPLIED_OK, o.kind());
++    }
++
++    @Test
++    void notApplied() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Foo", "1.0"), true), 3,
++            Map.of("Foo", "1.0"), Map.of(), Map.of("Foo", "1.0"));
++        assertEquals(AfterRestart.Kind.NOT_APPLIED, o.kind());
++    }
++
++    @Test
++    void noBootReportNotCompared() {
++        assertEquals(AfterRestart.Kind.NOT_COMPARED, AfterRestart.evaluate(staged(Map.of("Foo", "1.0"), true), 4,
++            null, null, Map.of("Foo", "1.0")).kind());
++        assertEquals(AfterRestart.Kind.NOT_COMPARED, AfterRestart.evaluate(staged(Map.of(), false), 4,
++            Map.of(), Map.of("Foo", "boom"), Map.of("Foo", "1.0")).kind());
++    }
++
++    @Test
++    void nothingStaged() {
++        assertEquals(AfterRestart.Kind.NOTHING_STAGED, AfterRestart.evaluate(new UpdateState(), 4,
++            Map.of(), Map.of(), Map.of()).kind());
++    }
++
++    @Test
++    void newFailuresSortedByName() {
++        final AfterRestart.Outcome o = AfterRestart.evaluate(staged(Map.of("Zed", "1", "Alpha", "1"), true), 4,
++            Map.of(), Map.of("Zed", "z broke", "Alpha", "a broke"), Map.of("Zed", "1", "Alpha", "1"));
++        assertEquals(List.of("Alpha: a broke", "Zed: z broke"), o.newFailures());
++        assertTrue(o.detail().contains("2"), o.detail());
++    }
++}
+diff --git a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
+index bb05c1a406efc30aacbb4ca9fc7a42e2f767b8db..efc6ac121ea24a3f1437635aa3945e87378b76bd 100644
+--- a/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
++++ b/src/test/java/com/swag617/spaper/ops/UpdateMessagesTest.java
+@@ -9,6 +9,7 @@ import java.util.List;
+ import org.junit.jupiter.api.Test;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ class UpdateMessagesTest {
+     private static McVersion v(final String s) {
+@@ -77,4 +78,29 @@ class UpdateMessagesTest {
+     void checkFailed() {
+         assertEquals("Couldn't check for SPaper updates: timed out. Trying again in 6 hours.", UpdateMessages.checkFailed("timed out"));
+     }
++
++    @Test
++    void afterRestartLines() {
++        assertEquals(List.of("SPaper build 4 is running. Every plugin that came up before came up again."),
++            UpdateMessages.afterRestart(new AfterRestart.Outcome(AfterRestart.Kind.APPLIED_OK, List.of(), ""), 3, 4, false));
++        final List<String> rolled = UpdateMessages.afterRestart(new AfterRestart.Outcome(AfterRestart.Kind.APPLIED_NEW_FAILURES,
++            List.of("Foo: NullPointerException during enable", "Bar: missing class"), ""), 3, 4, true);
++        final String block = String.join("\n", rolled);
++        assertTrue(block.contains("Foo: NullPointerException during enable"), block);
++        assertTrue(block.contains("Bar: missing class"), block);
++        assertTrue(block.contains("Build 3 returns at the next restart"), block);
++        assertTrue(block.contains("/spaper update cancel"), block);
++        final String kept = String.join("\n", UpdateMessages.afterRestart(new AfterRestart.Outcome(AfterRestart.Kind.APPLIED_NEW_FAILURES,
++            List.of("Foo: boom"), ""), 3, 4, false));
++        assertTrue(kept.contains("Foo: boom"), kept);
++        assertTrue(!kept.contains("returns at the next restart"), kept);
++        assertTrue(kept.contains("/spaper update rollback"), kept);
++        final String notCompared = String.join("\n", UpdateMessages.afterRestart(new AfterRestart.Outcome(AfterRestart.Kind.NOT_COMPARED, List.of(), ""), 3, 4, false));
++        assertTrue(notCompared.startsWith("SPaper build 4 is running."), notCompared);
++        assertTrue(notCompared.contains("nothing was compared"), notCompared);
++        final String notApplied = String.join("\n", UpdateMessages.afterRestart(new AfterRestart.Outcome(AfterRestart.Kind.NOT_APPLIED, List.of(),
++            "the installer reported: failed: access denied"), 3, 4, false));
++        assertTrue(notApplied.contains("still build 3"), notApplied);
++        assertTrue(notApplied.contains("access denied"), notApplied);
++    }
+ }
